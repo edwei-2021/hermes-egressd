@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hermes-egressd"
+dynamic = ["version"]
+description = "L0 出口層：全域速率治理閘道（hermes 分層重建）— 先領證、後發請求、必歸證"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pyyaml>=6",
+    "requests>=2.28",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[tool.setuptools]
+packages = ["egressd"]
+py-modules = ["egressd_client"]
+
+[tool.setuptools.dynamic]
+version = { attr = "egressd.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
