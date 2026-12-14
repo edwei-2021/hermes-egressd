@@ -78,8 +78,8 @@ class EgressClient:
         return msg["result"]
 
     def _load_domains(self):
-        # 每次都向 daemon 取最新域名冊（政策熱重載即時生效，H0-03）
-        return self._rpc("policy_get", {})["policy"].get("domains", {})
+        # 每次都向 daemon 取最新域名冊（政策熱重載即時生效，H0-03；走資料面 domains 方法）
+        return self._rpc("domains", {})["domains"]
 
     def infer_bucket(self, url: str) -> str:
         host = (urlparse(url).hostname or "").lower()
@@ -175,3 +175,44 @@ class EgressClient:
     def state(self, bucket=None):   return self._rpc("state", {"bucket": bucket})
     def health(self):               return self._rpc("health", {})
     def close(self):                self.session.close()
+
+
+class EgressAdminClient:
+    """管理面客戶端（socket 0600）：breaker_reset / policy_get / shutdown。"""
+
+    def __init__(self, socket_path: str, timeout: float = 15.0):
+        self.socket_path = socket_path
+        self.timeout = timeout
+
+    def _rpc(self, method: str, params: dict):
+        payload = (json.dumps({"id": 1, "method": method, "params": params}) + "\n").encode()
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(self.timeout)
+        try:
+            s.connect(self.socket_path)
+            s.sendall(payload)
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    raise EgressPolicy("conn_closed", "daemon 提前關閉連線")
+                buf += chunk
+        finally:
+            s.close()
+        msg = json.loads(buf.decode("utf-8"))
+        if "error" in msg:
+            e = msg["error"]
+            raise EgressPolicy(e.get("code", "?"), e.get("message", "?"))
+        return msg["result"]
+
+    def breaker_reset(self, bucket: str, reason: str):
+        return self._rpc("breaker_reset", {"bucket": bucket, "reason": reason})
+
+    def policy_get(self):
+        return self._rpc("policy_get", {})
+
+    def health(self):
+        return self._rpc("health", {})
+
+    def shutdown(self):
+        return self._rpc("shutdown", {})

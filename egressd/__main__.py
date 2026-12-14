@@ -19,7 +19,9 @@ from . import __version__
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="egressd")
-    ap.add_argument("--socket", help="UDS 路徑")
+    ap.add_argument("--socket", help="UDS 路徑（資料面 0660）")
+    ap.add_argument("--admin-socket", default=None,
+                    help="管理面 UDS（0600，預設 <socket>.admin）")
     ap.add_argument("--policy", help="政策檔 YAML")
     ap.add_argument("--audit", default=None, help="稽核 JSONL 路徑（預設 <socket>.audit.jsonl）")
     ap.add_argument("--lease-s", type=float, default=None, help="全域覆寫許可證租約秒數")
@@ -34,24 +36,30 @@ def main(argv=None):
     from .audit import AuditLog
     from .policy import PolicyError
     from .core import Governor
-    from .server import EgressdServer
+    from .server import EgressdServer, DATA_METHODS, ADMIN_METHODS
     try:
         audit = AuditLog(a.audit or (a.socket + ".audit.jsonl"))
         gov = Governor(a.policy, audit, seed=a.seed, lease_override=a.lease_s)
     except PolicyError as e:
         print(f"政策非法，拒絕啟動: {e}", file=sys.stderr)
         return 2
-    srv = EgressdServer(a.socket, gov)
-    print(f"egressd {__version__} listening on {a.socket}", flush=True)
+    admin_path = a.admin_socket or (a.socket + ".admin")
+    srv = EgressdServer(a.socket, gov, methods=DATA_METHODS, mode=0o660)
+    adm = EgressdServer(admin_path, gov, methods=ADMIN_METHODS, mode=0o600)
+    import threading
+    threading.Thread(target=adm.serve_forever, daemon=True).start()
+    print(f"egressd {__version__} listening on {a.socket} "
+          f"(admin {admin_path})", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        try:
-            os.unlink(a.socket)
-        except OSError:
-            pass
+        for p in (a.socket, admin_path):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
     return 0
 
 

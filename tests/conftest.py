@@ -44,6 +44,7 @@ class DaemonCtl:
     def __init__(self, tmp_path, policy=None, policy_text=None,
                  seed=0, lease_s=None, name="d"):
         self.sock = str(tmp_path / f"{name}.sock")
+        self.admin_sock = self.sock + ".admin"
         self.policy_file = str(tmp_path / f"{name}.yaml")
         self.audit_file = str(tmp_path / f"{name}.audit.jsonl")
         text = policy_text if policy_text is not None else yaml.safe_dump(
@@ -77,11 +78,15 @@ class DaemonCtl:
         return False
 
     # --- RPC ---
-    def rpc(self, method, params=None, timeout=15):
+    def rpc(self, method, params=None, timeout=15, admin=None):
+        # 管理面方法自動走 admin socket（除非明確指定 admin=False）
+        admin_only = method in {"breaker_reset", "shutdown", "policy_get"}
+        path = self.admin_sock if (admin if admin is not None
+                                   else admin_only) else self.sock
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.settimeout(timeout)
         try:
-            s.connect(self.sock)
+            s.connect(path)
             s.sendall((json.dumps({"id": 1, "method": method,
                                    "params": params or {}}) + "\n").encode())
             buf = b""

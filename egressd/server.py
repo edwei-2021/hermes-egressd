@@ -4,8 +4,10 @@
 應答： {"id":1,"result":{...}}\n        或
        {"id":1,"error":{"class":...,"code":...,"message":...}}\n
 
-方法白名單：acquire / complete / state / breaker_reset / policy_get / health / shutdown
-（协议外一律 DENY_POLICY/unknown_method，避免靜默行為。）
+方法白名單分兩面（H1-03）：
+  資料面 socket 0660：acquire / complete / state / domains / health
+  管理面 socket 0600：breaker_reset / shutdown / policy_get / health
+（协议外一律 DENY_POLICY；在另一面的方法回 method_not_allowed。）
 """
 from __future__ import annotations
 
@@ -15,6 +17,10 @@ import socketserver
 import threading
 
 from .core import RpcError
+
+DATA_METHODS = {"acquire", "complete", "state", "domains", "health"}
+ADMIN_METHODS = {"breaker_reset", "shutdown", "policy_get", "health"}
+KNOWN_METHODS = DATA_METHODS | ADMIN_METHODS
 
 
 class Handler(socketserver.StreamRequestHandler):
@@ -34,12 +40,13 @@ class EgressdServer(socketserver.ThreadingUnixStreamServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, path: str, governor):
+    def __init__(self, path: str, governor, methods=DATA_METHODS, mode=0o660):
         if os.path.exists(path):
             os.unlink(path)
         super().__init__(path, Handler)
-        os.chmod(path, 0o660)
+        os.chmod(path, mode)
         self.governor = governor
+        self.methods = set(methods)
         self._lock = threading.Lock()
 
     def dispatch_line(self, line: bytes) -> bytes:
@@ -67,6 +74,11 @@ class EgressdServer(socketserver.ThreadingUnixStreamServer):
 
     def _call(self, method, params):
         g = self.governor
+        if method not in self.methods:
+            if method in KNOWN_METHODS:
+                raise RpcError("DENY_POLICY", "method_not_allowed",
+                               f"方法 {method!r} 不在本 socket 權限面")
+            raise RpcError("DENY_POLICY", "unknown_method", f"無此方法 {method!r}")
         if method == "acquire":
             return g.acquire(params.get("bucket"), params.get("op"),
                              params.get("timeout_s", 0.0), params.get("trace_id"))
@@ -75,6 +87,8 @@ class EgressdServer(socketserver.ThreadingUnixStreamServer):
                               params.get("error"))
         if method == "state":
             return g.state_snapshot(params.get("bucket"))
+        if method == "domains":
+            return g.domains_map()
         if method == "breaker_reset":
             return g.breaker_reset(params.get("bucket"), params.get("reason"))
         if method == "policy_get":

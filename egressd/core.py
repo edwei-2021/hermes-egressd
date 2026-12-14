@@ -424,6 +424,12 @@ class Governor:
             self.audit.emit("breaker_reset", bucket=bucket, reason=reason, was=was)
             return {"ok": True, "was": was}
 
+    def domains_map(self) -> dict:
+        """資料面专用的唯讀域名冊（客戶端逐跳定桶用，不回其他政策內容）。"""
+        self.reload_if_changed()
+        with self._lock:
+            return {"domains": dict(self.policy.get("domains", {}))}
+
     def policy_get(self) -> dict:
         self.reload_if_changed()
         with self._lock:
