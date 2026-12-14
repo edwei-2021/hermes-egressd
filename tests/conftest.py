@@ -42,18 +42,20 @@ class DaemonCtl:
     """啟動/操作 egressd 子程序；測試一律經此走真實 UDS 協定（端到端）。"""
 
     def __init__(self, tmp_path, policy=None, policy_text=None,
-                 seed=0, lease_s=None, name="d"):
+                 seed=0, lease_s=None, name="d", state_dir=None):
         self.sock = str(tmp_path / f"{name}.sock")
         self.admin_sock = self.sock + ".admin"
         self.policy_file = str(tmp_path / f"{name}.yaml")
         self.audit_file = str(tmp_path / f"{name}.audit.jsonl")
+        self.state_dir = state_dir if state_dir is not None else self.sock + ".state.d"
+        self._tmp, self._name, self._seed, self._lease = tmp_path, name, seed, lease_s
         text = policy_text if policy_text is not None else yaml.safe_dump(
             policy if policy is not None else base_policy())
         with open(self.policy_file, "w", encoding="utf-8") as f:
             f.write(text)
         args = [sys.executable, "-m", "egressd", "--socket", self.sock,
                 "--policy", self.policy_file, "--audit", self.audit_file,
-                "--seed", str(seed)]
+                "--seed", str(seed), "--state-dir", self.state_dir]
         if lease_s is not None:
             args += ["--lease-s", str(lease_s)]
         env = dict(os.environ, PYTHONPATH=REPO)
@@ -62,6 +64,21 @@ class DaemonCtl:
         if not self._wait():
             err = self.proc.stderr.read().decode(errors="replace")
             raise DaemonDied(self.proc.returncode, err)
+
+    def reopen(self, seed=None):
+        """以同一 socket/policy/audit/state 路徑再起一個 daemon（重啟語意）。"""
+        with open(self.policy_file, encoding="utf-8") as f:
+            text = f.read()
+        return DaemonCtl(self._tmp, policy_text=text,
+                         seed=self._seed if seed is None else seed,
+                         lease_s=self._lease, name=self._name,
+                         state_dir=self.state_dir)
+
+    def kill9(self):
+        """模擬崩潰：SIGKILL，不走任何清理路徑（H0-02 測試用）。"""
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait(timeout=5)
 
     def _wait(self, timeout=8):
         t0 = time.time()

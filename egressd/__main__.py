@@ -26,6 +26,9 @@ def main(argv=None):
     ap.add_argument("--audit", default=None, help="稽核 JSONL 路徑（預設 <socket>.audit.jsonl）")
     ap.add_argument("--lease-s", type=float, default=None, help="全域覆寫許可證租約秒數")
     ap.add_argument("--seed", type=int, default=None, help="jitter 隨機種子（可重現測試）")
+    ap.add_argument("--state-dir", default=None,
+                    help="治理狀態目錄（H0-02；預設 <socket>.state.d，"
+                         "傳空字串＝停用持久化）")
     ap.add_argument("--version", action="store_true")
     a = ap.parse_args(argv)
     if a.version:
@@ -37,12 +40,36 @@ def main(argv=None):
     from .policy import PolicyError
     from .core import Governor
     from .server import EgressdServer, DATA_METHODS, ADMIN_METHODS
+    from .statestore import StateStore, StateError
+    audit = None
     try:
         audit = AuditLog(a.audit or (a.socket + ".audit.jsonl"))
-        gov = Governor(a.policy, audit, seed=a.seed, lease_override=a.lease_s)
+    except OSError as e:
+        print(f"稽核檔開不起來，拒絕啟動: {e}", file=sys.stderr)
+        return 2
+    store = None
+    state_dir = a.state_dir if a.state_dir is not None else (a.socket + ".state.d")
+    if state_dir:
+        try:
+            # 單寫鎖先於載入：第二個 daemon 立刻被擋（design §3）
+            store = StateStore(state_dir, audit)
+        except StateError as e:
+            audit.emit("second_instance_refused" if e.code == "locked"
+                       else "state_corrupt", code=e.code, detail=e.message)
+            print(f"狀態層拒絕啟動（{e.code}），fail-closed: {e.message}",
+                  file=sys.stderr)
+            return 3
+    try:
+        gov = Governor(a.policy, audit, seed=a.seed, lease_override=a.lease_s,
+                       store=store)
     except PolicyError as e:
         print(f"政策非法，拒絕啟動: {e}", file=sys.stderr)
         return 2
+    except StateError as e:
+        audit.emit("state_corrupt", code=e.code, detail=e.message)
+        print(f"狀態層拒絕啟動（{e.code}），fail-closed: {e.message}",
+              file=sys.stderr)
+        return 3
     admin_path = a.admin_socket or (a.socket + ".admin")
     srv = EgressdServer(a.socket, gov, methods=DATA_METHODS, mode=0o660)
     adm = EgressdServer(admin_path, gov, methods=ADMIN_METHODS, mode=0o600)

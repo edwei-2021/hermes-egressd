@@ -24,6 +24,8 @@ from collections import deque
 
 from . import __version__, INTERFACE_VERSION
 from .policy import load as policy_load, PolicyError
+from .statestore import (NullStore, StateError,          # noqa: F401 再匯出 StateError
+                         EV_ACQ, EV_BRK, EV_CMP, EV_DEN, EV_LXP, EV_THR)
 
 
 class RpcError(Exception):
@@ -71,7 +73,8 @@ def _seconds_to_midnight() -> float:
 
 
 class Governor:
-    def __init__(self, policy_path: str, audit, seed=None, lease_override=None):
+    def __init__(self, policy_path: str, audit, seed=None, lease_override=None,
+                 store=None):
         self.policy_path = policy_path
         self.audit = audit
         self.rng = random.Random(seed)
@@ -81,6 +84,9 @@ class Governor:
         self.policy, self.policy_hash = self._load(strict=True)
         self.state: dict[str, BucketState] = {}
         self._build_states()
+        # H0-02：決策即落盤。未給 state-dir → NullStore（行為同 v0.2）
+        self.store = store or NullStore()
+        self.store.load(self)
         self.started_at = time.time()
         audit.emit("daemon_start", version=__version__, policy_hash=self.policy_hash)
         self._reaper_stop = threading.Event()
@@ -133,6 +139,7 @@ class Governor:
         while not self._reaper_stop.wait(1.0):
             with self._lock:
                 self._reap_all()
+                self.store.compact_check(self)   # H0-02：壓實閘門（設計稿閾值）
 
     def _reap_all(self):
         now = time.monotonic()
@@ -151,6 +158,7 @@ class Governor:
                     b.active_probe_id = None
                 self.audit.emit("lease_expired", bucket=b.name, permit_id=pid,
                                 trace_id=p.get("trace_id"))
+                self.store.append(EV_LXP, b=b.name, id=pid, pr=bool(p["probe"]))
 
     # ---------- 核心：acquire ----------
     def acquire(self, bucket: str, op: str, timeout_s: float = 0.0,
@@ -224,6 +232,8 @@ class Governor:
             self.audit.emit("breaker_half_open", bucket=b.name)
             permit = self._issue(b, op, trace_id, probe=True, use_token=False)
             b.active_probe_id = permit["permit_id"]
+            self.store.append(EV_BRK, b=b.name, ev="halfopen",
+                              ap=permit["permit_id"])
             return {"permit": permit}
         rate = b.cfg["rate_per_min"] / 60.0
         b.tokens = min(float(b.cfg["burst"]), b.tokens + (now - b.last_refill) * rate)
@@ -249,6 +259,12 @@ class Governor:
         b.active += 1
         b.daily_used += 1
         b.counters["acquired"] += 1
+        # H0-02：領證即落盤（tk＝當下桶水位＋換算 wall 的補充基準）
+        self.store.append(EV_ACQ, b=b.name, id=pid, p=probe,
+                          exp=permit["expires_at"],
+                          tk=[round(b.tokens, 6),
+                              round(time.time() - (time.monotonic()
+                                                   - b.last_refill), 3)])
         return permit
 
     def _deny(self, b: BucketState, deny, waited0) -> dict:
@@ -260,6 +276,7 @@ class Governor:
                         "waited_s": round(time.monotonic() - waited0, 3)}}
         self.audit.emit("acquire_deny", bucket=b.name, reason=reason,
                         retry_after_s=out["deny"]["retry_after_s"])
+        self.store.append(EV_DEN, b=b.name)
         return out
 
     # ---------- 核心：complete ----------
@@ -304,6 +321,7 @@ class Governor:
                 if rec.get("settled"):   # 重複歸證：不再重複計入熔斷/槽位
                     self.audit.emit("complete", bucket=b.name, permit_id=permit_id,
                                     duplicate=True)
+                    self.store.append(EV_CMP, b=b.name, id=permit_id, dup=1)
                     return {"ok": True, "late": True, "duplicate": True}
             rec = dict(rec, settled=True)
             probe = rec.get("probe", False)
@@ -319,6 +337,7 @@ class Governor:
                     b.counters["errors"] += 1
                 self.audit.emit("probe_stale", bucket=b.name, permit_id=permit_id,
                                 http_status=hs, error=error, late=late or None)
+                self.store.append(EV_CMP, b=b.name, id=permit_id, h=hs, e=error)
                 return {"ok": True, "late": late, "probe_stale": True}
             if error is not None:
                 b.counters["errors"] += 1
@@ -338,6 +357,7 @@ class Governor:
                             latency_ms=(outcome or {}).get("latency_ms"),
                             bytes=(outcome or {}).get("bytes"),
                             trace_id=rec.get("trace_id"))
+            self.store.append(EV_CMP, b=b.name, id=permit_id, h=hs, e=error)
             return {"ok": True, "late": late}
 
     def _on_throttle(self, b: BucketState, probe: bool):
@@ -345,6 +365,7 @@ class Governor:
         b.counters["throttle"] += 1
         w = b.cfg["breaker"]["window_s"]
         b.throttles.append(now)
+        self.store.append(EV_THR, b=b.name)
         while b.throttles and b.throttles[0] < now - w:
             b.throttles.popleft()
         if probe:
@@ -369,6 +390,9 @@ class Governor:
         self.audit.emit("breaker_open", bucket=b.name, level=b.level,
                         cooldown_s=round(cooldown, 3), reason=reason,
                         give_up=b.give_up)
+        self.store.append(EV_BRK, b=b.name, ev="open", lvl=b.level,
+                          until_w=round(time.time() + cooldown, 3),
+                          gu=b.give_up, reason=reason)
 
     def _close_breaker(self, b: BucketState, via: str):
         if b.open_until is not None:
@@ -379,6 +403,7 @@ class Governor:
         b.active_probe_id = None
         b.give_up = False
         b.throttles.clear()
+        self.store.append(EV_BRK, b=b.name, ev="close", via=via)
 
     # ---------- 查詢與管理 ----------
     def state_snapshot(self, bucket: str | None = None) -> dict:
@@ -445,4 +470,11 @@ class Governor:
 
     def shutdown(self):
         self._reaper_stop.set()
+        # H0-02：優雅關機＝落完整快照＋截日誌 → 重啟零重放
+        try:
+            with self._lock:
+                self.store.final_snapshot(self)
+        except StateError as e:
+            self.audit.emit("state_snapshot_failed", code=e.code,
+                            detail=e.message)
         self.audit.emit("shutdown")
