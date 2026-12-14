@@ -12,8 +12,8 @@ ExecStart=/home/kevin/Rebuild202612/hermes-egressd/.venv/bin/python -m egressd \
     --audit /home/kevin/.hermes/logs/egressd_audit.jsonl
 Restart=on-failure
 RestartSec=5
-# 政策非法時 exit 2：重啟三次仍起不來就留在失敗態等人修（不無限重刷）
-SuccessExitStatus=2
+# 政策非法 exit 2、狀態層讀不懂/單寫鎖被佔 exit 3：重啟三次仍起不來就留在失敗態等人修（不無限重刷）
+SuccessExitStatus=2 3
 NoNewPrivileges=true
 ProtectSystem=strict
 ReadWritePaths=/home/kevin/.hermes/logs /run/user

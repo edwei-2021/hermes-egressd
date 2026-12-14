@@ -1,6 +1,6 @@
 # 設計稿：崩潰後治理狀態持久化（H0-02）
 
-狀態：**設計稿，待 Ed 准後實作**（准之前 main 不動）。回滾基線：tag `pre-review-fixes`。
+狀態：**已准（Ed「準囉」，A 案）＋已實作**——落地於 SPEC §6.6＋`egressd/statestore.py`，91 passed。
 
 ## 1. 因果鏈（為什麼非做不可）
 

@@ -1,7 +1,8 @@
 # L0 出口層規格 — hermes-egressd
 
-版本：v0.2（2026-12-14）｜實作對應：`egressd/` 0.1.0｜測試：`tests/`（85 案全綠）
+版本：v0.3（2026-12-15）｜實作對應：`egressd/` 0.1.0｜測試：`tests/`（91 案全綠）
 > v0.2 為外部審查修訂輪：H0-01（過期探測隔離 probe_stale）、H0-03（逐跳領證、bucket 綁定域名冊、domains 唯讀方法）、H1-01（政策驗證邊界對齊）、H1-02（到頂 give_up、protected 一律 null）、H1-03（資料面/管理面雙 socket 分權）、H1-04（歸證失敗不靜默）。回滾點：tag `pre-review-fixes`。
+> v0.3 補上 H0-02（Ed 准，A 案）：治理狀態持久化——日誌＋快照、單寫鎖、fail-closed（§6.6）。設計依據：`docs/DESIGN-state-persistence.md`。
 
 > 本檔是 L0 的**介面正典**。上層（L4 抓取鏈、L5 口徑、L6 任務）只准透過本檔定義的
 > 介面與本層互動；實作細節可換，介面不可繞。審查者請以本檔為準逐條核對程式碼。
@@ -96,8 +97,9 @@ L0 是全域**對外請求的速率治理層**（egress governor）。它只回�
 | `egressd/policy.py` | 政策檔載入＋**嚴格驗證**（未知鍵、非法數值一律拒絕）；`DEFAULT_BREAKER` 正典值 |
 | `egressd/core.py` | `Governor`：令牌桶、併發槽、每日預算、熔斷狀態機、許可證生命週期、租約回收、熱重載 |
 | `egressd/audit.py` | 一行一 JSON 的稽核日誌（逐行 flush、執行緒鎖） |
+| `egressd/statestore.py` | **治理狀態持久化（H0-02，§6.6）**：只追加日誌＋原子快照＋單寫 flock；`NullStore`＝未啟用時行為同 v0.2 |
 | `egressd/server.py` | Unix domain socket 伺服器；newline-delimited JSON-RPC；方法白名單 |
-| `egressd/__main__.py` | CLI 啟動（§10）；非法政策 exit 2 |
+| `egressd/__main__.py` | CLI 啟動（§10）；非法政策 exit 2；狀態層拒絕開工 exit 3 |
 | `egressd_client.py` | 被認可客戶端（§9）：強制領證→發→歸證；型別化例外 |
 
 ---
@@ -306,6 +308,35 @@ CLOSED ──窗內 trip_count 次 429──► OPEN(level=1, 冷卻 base_s·2^0
                遲到的探測結果走 probe_stale（只計數、不动熔斷，H0-01）
 ```
 
+### 6.6 治理狀態持久化（H0-02；正典 `docs/DESIGN-state-persistence.md`）
+
+**病根**：v0.2 的治理態全在記憶體——daemon 一死重啟即失憶，daily 歸零、熔斷歸零、
+在途蒸發＝同一天配額可被無限重刷（風暴根因復活）。
+
+**模型**：只追加日誌（journal，唯一真相）＋間歇快照（加速重啟）；重啟＝載快照＋重放
+`seq >` 快照邊界的日誌事件（seq 過濾，杜絕雙計）。記憶體態只是日誌的快取。
+
+| 事件 | 記錄時機 | 落盤強度（Ed 准，A 案） |
+|------|----------|--------------------------|
+| `a` 領證（含桶水位/租約到期 wall） | `acquire` 回包**之前** | write＋flush |
+| `c` 歸證（duplicate/probe_stale 旁路也留痕） | `complete` 回包之前 | write＋flush |
+| `d` 拒絕 · `t` 限流計數 | 回包之前 | write＋flush |
+| `x` 租約回收（探測證帶 `pr`） | reaper 掃到時 | write＋flush |
+| `k` 熔斷轉換（open/close/halfopen/reset） | 狀態轉換當下 | write＋flush＋**fsync**（生死事件零誤差） |
+
+**邊界**：
+* `seq` 單調＝防重放防雙計；`seq` 倒退 → 拒絕開工。
+* 時間基底：runtime 用 monotonic，落盤一律換算 wall（重啟後 monotonic 歸零）。
+* 壓實：日誌 >50,000 行或快照舊於 900s → 原子換檔（tmp→os.replace）＋截日誌。
+* 優雅關機：落完整快照＋截日誌 → 重啟零重放。
+* 單寫：state-dir 內 `daemon.lock` 排他 flock——第二個 daemon 拿不到鎖 → **exit 3**，
+  絕不雙寫；鎖在程式退出自動釋放（OS 語意，崩潰無殘留）。
+* **fail-closed**：快照破損／日誌**中間**非法 → `state_corrupt` 稽核＋**exit 3**
+  （不猜、不覆寫、不擦除；人工介入）。唯一寬容：末行無換行（寫一半被 kill）→
+  丟棄末行＋`journal_tail_dropped` 續啟。
+* 目錄權限 0700；落盤內容僅計數/時間/permit id——零 URL 零個資。
+* 未給 `--state-dir`（空字串）→ `NullStore`：行為與 v0.2 完全一致（向後相容）。
+
 ## 7. 型別化錯誤正典（上層只認這四類）
 
 | class | code（reason） | 呼叫端應變 |
@@ -318,9 +349,9 @@ CLOSED ──窗內 trip_count 次 429──► OPEN(level=1, 冷卻 base_s·2^0
 
 ## 8. 稽核事件目錄（JSONL，每行含 ts/event）
 
-`daemon_start` · `acquire_ok`(bucket, op, trace_id, permit_id, probe, waited_s) · `acquire_deny`(reason, retry_after_s, waited_s) · `complete`(http_status, error, late, latency_ms, bytes, duplicate?) · `probe_stale`(bucket, permit_id, http_status, error, late — 過期世代探測結果，H0-01) · `lease_expired`(settled:false) · `breaker_open`(level, cooldown_s, reason, give_up) · `breaker_half_open` · `breaker_close`(via: probe_ok∣probe_error∣probe_5xx∣manual_reset) · `breaker_reset`(reason, was) · `policy_reload`(hash) · `policy_reload_failed`(error) · `shutdown`。
+`daemon_start` · `acquire_ok`(bucket, op, trace_id, permit_id, probe, waited_s) · `acquire_deny`(reason, retry_after_s, waited_s) · `complete`(http_status, error, late, latency_ms, bytes, duplicate?) · `probe_stale`(bucket, permit_id, http_status, error, late — 過期世代探測結果，H0-01) · `lease_expired`(settled:false) · `breaker_open`(level, cooldown_s, reason, give_up) · `breaker_half_open` · `breaker_close`(via: probe_ok∣probe_error∣probe_5xx∣manual_reset) · `breaker_reset`(reason, was) · `policy_reload`(hash) · `policy_reload_failed`(error) · `shutdown` · **狀態層（H0-02）**：`state_replay`(snapshot, lines) · `state_snapshot_written`(seq, journal_lines) · `journal_tail_dropped`(detail) · `second_instance_refused`(code, detail) · `state_corrupt`(code, detail) · `state_snapshot_failed`(code, detail)。
 
-**覆蓋測試**（`test_audit_coverage.py`）要求每個事件型別在一輪操作裡全部實際出現過——日誌有事件型別從未被觸發，代表那條路徑根本沒被測到。
+**覆蓋測試**（`test_audit_coverage.py`）要求核心事件型別在一輪操作裡全部實際出現過——日誌有事件型別從未被觸發，代表那條路徑根本沒被測到。狀態層事件（`state_replay`、`journal_tail_dropped`、`second_instance_refused`、`state_corrupt`）屬崩潰／損毀路徑，由 `test_state_persistence.py` 各自實測觸發。
 
 ## 9. 被認可客戶端 `egressd_client.EgressClient`（上層唯一准用抓取入口）
 
@@ -347,12 +378,14 @@ c.state(bucket=None); c.health(); c.infer_bucket(url); c.close()
 # 啟動 daemon（資料面 0660；管理面預設 <socket>.admin 0600，可用 --admin-socket 另指定）
 python -m egressd --socket /run/user/1000/egressd.sock \
     --policy policy/buckets.yaml [--audit ~/.hermes/logs/egressd_audit.jsonl] \
-    [--admin-socket PATH] [--lease-s 120] [--seed 0]
-#   非法政策檔 → exit 2；--audit 省略時預設 <socket>.audit.jsonl
+    [--admin-socket PATH] [--state-dir DIR] [--lease-s 120] [--seed 0]
+#   非法政策檔 → exit 2；狀態層讀不懂或單寫鎖被佔 → exit 3（H0-02，§6.6）
+#   --audit 省略時預設 <socket>.audit.jsonl；--state-dir 預設 <socket>.state.d，
+#   傳空字串＝停用持久化（NullStore，行為同 v0.2）
 
 # 跑測試（全部流量只打 127.0.0.1 本地假站，零碰外部網站）
 python -m venv .venv && .venv/bin/pip install pyyaml requests pytest
-.venv/bin/python -m pytest tests -q     # 85 passed
+.venv/bin/python -m pytest tests -q     # 91 passed
 ```
 
 本機開發用 `scripts/run_dev.sh`（起 fixture 政策 daemon 於 `/tmp`）；正式機部署見 `systemd/egressd.service`。
@@ -361,7 +394,8 @@ python -m venv .venv && .venv/bin/pip install pyyaml requests pytest
 
 * 測試一律 127.0.0.1 fixture server；**不用外部真實網站做開發測試、不做 TLS 攔截**（Ed 合規紅線）。
 * repo 內嚴禁密鑰∕個資；政策檔若需引用 token 只寫**環境變數名稱**，daemon 不碰密鑰（密鑰留在握有它的抓取端）。
-* socket 兩面分權（H1-03）：資料面 `0660`（同組服務可領證/歸證/讀狀態）、管理面 `0600`（只有操作者本人可人工解封/停機/讀政策全文）。單機單用戶模型，不做 token 鉴權。
+* socket 兩面分權（H1-03）：資料面 `0660`（同組服務可領證/歸證/讀狀態）、管理面 `0600`（只有操作者本人可人工解封/停機/讀政策全文）。單機單用戶模型，不做 token 鑑權。
+* 狀態層（H0-02）：state-dir `0700`、單寫 flock（第二實例 exit 3）、讀不懂 fail-closed（exit 3）；落盤零 URL 零個資。
 * 熔斷 fail-closed 到 48h 上限＝寧可停工等人工，不試探站方——這是政策不是 bug。
 
 ## 12. 測試覆蓋矩陣（介面×參數×路徑）
@@ -392,6 +426,7 @@ python -m venv .venv && .venv/bin/pip install pyyaml requests pytest
 | 治理：熔斷全狀態機 | `test_breaker_full_cycle`（OPEN→HALF→升級→CLOSED） | `test_breaker_escalation_caps_at_max_s`（**到頂 give_up，停探測等人工**）, `test_protected_fail_closed_needs_manual_reset`, `test_protected_retry_null_during_cooldown`（H1-02 冷卻期也 null）, `test_window_s_outside_window_no_trip`, `test_jitter_range_with_seed`（--seed 可重現）, `test_non_throttle_status_does_not_trip` |
 | 熔斷：過期探測隔離（H0-01） | `test_stale_probe_200_keeps_newer_breaker_open`（＋反向序、人工 reset 情境，`test_breaker_stale_probe.py` 4 案） | 同檔：`probe_stale` 稽核必出現、熔斷級數不動 |
 | 治理：計數器 | `test_state_counters_track_activity` | — |
+| 狀態：崩潰重放（H0-02） | `test_kill9_preserves_daily_breaker_and_permits`（SIGKILL 後 daily/熔斷/在途證俱在、新請求仍被擋）, `test_clean_restart_zero_replay_daily_continuous`（優雅關機＝快照＋截日誌→零重放）, `test_snapshot_compaction_equivalence`（壓實前後逐欄位等價） | `test_second_instance_refused_exit3`（單寫鎖→exit 3）, `test_corrupt_journal_mid_exit3`（中損→exit 3＋state_corrupt）, `test_partial_tail_line_dropped`（末行截斷→丟棄續啟） |
 | 政策：熱重載 | `test_policy_hot_reload` | `test_policy_reload_bad_file_keeps_old` |
 | 政策：啟動閘門 | — | `test_startup_rejects_bad_policy`(exit 2), `test_startup_rejects_unknown_domain_target`, **H1-01 系列**（`test_policy_validation.py`：daily null 准、jitter≥1 拒、base>max 生效合併拒、小數整數欄位拒） |
 | CLI | `test_cli_version_flag` | `test_cli_requires_socket_and_policy`（exit 2）, `--lease-s`∕`--seed` 經治理測試涵蓋 |
@@ -400,7 +435,7 @@ python -m venv .venv && .venv/bin/pip install pyyaml requests pytest
 | 客戶端：歸證可靠（H0-03/H1-04） | `test_body_read_error_completes_permit`（截斷 body→error 歸證＋槽位歸還） | `test_complete_rpc_failure_raises_egress_complete`（complete 失敗→`EgressComplete`） |
 | 稽核完整性 | `test_every_audit_event_emitted`（12 事件全觸發）, `test_audit_lines_are_valid_json_with_ts` | — |
 
-已知未測（誠實聲明，供審查者補刀）：多進程同時 `breaker_reset` 的競態細節、`closed` Ring 期滿 2000 筆後的 late-complete 邊緣、socket 權限（0660/0600）在跨群組使用者下的實際 OS 層拒斥（目前測到的是權限位與方法面隔離，非多使用者環境）、崩潰後治理狀態持久化（H0-02，設計稿階段）。
+已知未測（誠實聲明，供審查者補刀）：多進程同時 `breaker_reset` 的競態細節、`closed` Ring 期滿 2000 筆後的 late-complete 邊緣、socket 權限（0660/0600）在跨群組使用者下的實際 OS 層拒斥（目前測到的是權限位與方法面隔離，非多使用者環境）、系統時鐘大幅跳變／休眠醒來後 wall↔monotonic 換算的極端誤差（H0-02 有換算式與重放測試，未做時鐘操弄）、壓實中途（快照寫好、日誌未截）被 kill 的崩潰窗（重放有 seq 過濾保護，未實測該中點）。
 
 ## 13. 瀏覽器 sidecar 契約（H0-04∕H0-05；本節為契約，實作隨 P5 落地）
 
