@@ -4,3 +4,5 @@
 （egressd_client.py）執行，並強制「先領證、後發_request、歸證」。
 """
 __version__ = "0.1.0"
+#: 介面版號（上層只認這個，升級採「只加不改不刪」；審查裁決對帳#1）
+INTERFACE_VERSION = "l0.1"

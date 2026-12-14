@@ -156,7 +156,9 @@ def test_client_connection_error_still_completes(daemon, site):
 
 def test_client_helpers_state_health(daemon, site):
     c = EgressClient(daemon.sock)
-    assert c.health()["status"] == "ok"
+    h = c.health()
+    assert h["status"] == "ok"
+    assert h["interface_version"] == "l0.1"   # 介面版號（對帳#1）
     assert c.state()["fixture"]["counters"]["acquired"] == 0
     c.get(site.url("/ok"))
     assert c.state("fixture")["counters"]["acquired"] == 1

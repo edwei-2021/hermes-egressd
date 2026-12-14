@@ -44,26 +44,28 @@
 - **殭屍執行防呆**（12-14 教訓）：關鍵寫入一律「寫入→讀回比對」雙痕跡；排程狀態用兩段式 journal（start/end 都落盤）。
 
 ### 3.1 L0 出口層（hermes-egressd）
-**控制面**（不碰流量位元組，UDS 上的 JSON-RPC）：
+**介面正典以 repo 內 `docs/SPEC.md` §4（RPC）∕§9（客戶端）為準**（審查裁決對帳#1），本節只留摘要。控制面（不碰流量位元組，UDS JSON-RPC，雙 socket 分權）：
 ```
-acquire(bucket:str, op:str, timeout_s:int) -> Permit | Deny
-    Permit { permit_id, deadline_epoch, wait_s }      # 領證；超過 deadline 未 complete 視同違規，計入熔斷
-    Deny   { reason, retry_after_epoch }              # → RETRY_AFTER 或 BLOCKED
-complete(permit_id, outcome:{http_status, latency_ms, bytes})   # 異常路徑也必須調（client 用 with/finally 保證）
-state() -> 各桶狀態（供監控與 429 事後復盤）
+acquire(bucket, op, timeout_s, trace_id) -> Permit | Deny
+    Permit { permit_id, lease_expire_in_s, waited_s, probe }  # 租約到期未歸證 → lease_expired 違規
+    Deny   { reason, retry_after_s }                          # RETRY_AFTER｜BLOCKED｜BUDGET；null＝等人工
+complete(permit_id, {http_status, latency_ms, bytes} | {error})  # 異常路徑也必須歸證；client 內部保证
+state(bucket?) · domains() · health{interface_version:"l0.1",...}
+管理面(0600)：breaker_reset(bucket, reason) · policy_get() · shutdown()
 ```
-**被認可客戶端**（上層唯一准用的抓取入口）：
-- `egressd_requests.get/post(...)`：requests 相容簽名；內部 = acquire → 真實請求 → complete。
-- Playwright 接線：context 綁 `proxy=127.0.0.1:<port>` ＋本機 sidecar 按會話標籤記帳（桶歸屬由標籤決定，非 URL 猜測）。
-**政策檔** `policy/buckets.yaml`（唯一參數來源，禁止散落）：
+**被認可客戶端**（上層唯一准用抓取入口，`egressd_client.py`）：
+- `EgressClient.get/post/request(...)`：requests 相容簽名；**逐跳領證**（重定向每跳重新定桶領證，未註冊主機零位元組外出，見 SPEC §9）。
+- Playwright 接線：走 SPEC §13 瀏覽器 sidecar 契約（loopback proxy＋session tag，實作隨 P5）。
+**政策檔** `policy/buckets.yaml`（速度參數唯一來源，禁止散落；欄位∕邊界正典見 SPEC §5）：
 ```yaml
 buckets:
-  591:   { rate: 6/min, burst: 2, daily: 8000, cooldown_on_429: { base: 6h, max: 48h, jitter: 0.2 }, protected: true }
-  sinyi: { rate: 10/min, daily: 20000 }
-domains:                       # 域名冊：domain → bucket（域無關，純標籤）
-  "*.591.com.tw": 591
+  "591":   { rate_per_min: 6, burst: 2, daily: 8000, protected: true,
+             breaker: { base_s: 21600, max_s: 172800, jitter: 0.2 } }
+  sinyi:   { rate_per_min: 10, daily: 20000 }
+domains:                       # 域名冊：host 完全符合 或 *.母域名 最長後綴
+  "*.591.com.tw": "591"
 ```
-`protected: true` → 熔斷期間 **fail-closed**（寧可不做不硬打）。未領證流量不阻擋但寫 ANOMALY 稽核線。
+`protected: true` → 熔斷期間 **fail-closed**（retry_after_s 一律 null，等人工 reset）。未在册主機預設拒發。
 **對上承諾**：同桶全域排隊＝全系統一個出入口；**對上要求**：所有抓取必須經被認可客戶端（程式審查守則＋稽核線比對）。
 
 ### 3.2 L1 資料基礎設施（hermes-datacore）

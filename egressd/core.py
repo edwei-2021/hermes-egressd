@@ -22,7 +22,7 @@ import time
 import uuid
 from collections import deque
 
-from . import __version__
+from . import __version__, INTERFACE_VERSION
 from .policy import load as policy_load, PolicyError
 
 
@@ -434,10 +434,12 @@ class Governor:
         self.reload_if_changed()
         with self._lock:
             return {"version": 1, "path": self.policy_path,
+                    "interface_version": INTERFACE_VERSION,
                     "hash": self.policy_hash, "policy": self.policy}
 
     def health(self) -> dict:
         return {"status": "ok", "version": __version__,
+                "interface_version": INTERFACE_VERSION,
                 "uptime_s": round(time.time() - self.started_at, 1),
                 "buckets": sorted(self.state), "policy_hash": self.policy_hash}
 

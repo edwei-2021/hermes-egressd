@@ -211,7 +211,7 @@ breaker_reset(bucket: str, reason: str)   → {ok: true, was: {level, open_until
 
 ### 4.6 `health` — 存活探针
 
-`health()` → `{status: "ok", version, uptime_s, buckets: [桶名...], policy_hash}`。
+`health()` → `{status: "ok", version, interface_version, uptime_s, buckets: [桶名...], policy_hash}`。`interface_version`（現值 `l0.1`）是上層該認的版號：介面升級採「只加不改不刪」，上層启动時核對它。
 
 ### 4.7 `shutdown` — 優序停機
 
