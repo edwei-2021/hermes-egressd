@@ -13,7 +13,7 @@
 |------|-----|
 | 本機工作樹（現在就在這裡） | `~/Rebuild202612/hermes-egressd/` |
 | 遠端 repo（已上線） | **https://github.com/edwei-2021/hermes-egressd**（public，main＝`feb1703`） |
-| 上層對應計畫 | `~/Rebuild202612/REBUILD-PLAN.md` §4「GitHub 檔案結構」：本 repo 即其中 `hermes-egressd/` 一棵；需求檔對應 `specs/`、口徑在 L5 repo |
+| 上層對應計畫 | 本 repo 根 `REBUILD-PLAN.md` §4「GitHub 檔案結構」：本 repo 即其中 `hermes-egressd/` 一棵；13 份需求檔與口徑屬後續 repo，尚未公開（兩份含聊天室 ID，待脫敏） |
 
 目錄結構（repo 根）：
 
@@ -38,6 +38,7 @@ docs/SPEC.md             本檔：L0 介面正典
 systemd/egressd.service  正式機部署單元
 scripts/run_dev.sh       本地開發起 daemon
 README.md                快速開始與紅線
+REBUILD-PLAN.md          重建總計畫 v1.0（全層架構、層間介面正典 §3、P0~P9 開發計畫）
 ```
 
 ---
