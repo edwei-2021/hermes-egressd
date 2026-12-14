@@ -16,7 +16,7 @@ import json
 import socket
 import sys
 import time
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urljoin
 
 import requests
 
@@ -35,6 +35,11 @@ class EgressBudget(EgressError):      class_ = "BLOCKED"
 class EgressPolicy(EgressError):      class_ = "DENY_POLICY"
 
 
+class EgressComplete(EgressError):
+    """成功請求後的歸證（complete）失敗＝治理事件，不得靜默（H1-04）。"""
+    class_ = "DENY_POLICY"
+
+
 _DENY_MAP = {"rate_exhausted": EgressRetryAfter, "no_slot": EgressRetryAfter,
              "breaker_open": EgressBlocked, "daily_budget": EgressBudget}
 
@@ -51,10 +56,10 @@ class EgressClient:
         self._domains = None
 
     # ---------- RPC ----------
-    def _rpc(self, method: str, params: dict):
+    def _rpc(self, method: str, params: dict, timeout: float | None = None):
         payload = (json.dumps({"id": 1, "method": method, "params": params}) + "\n").encode()
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(self.rpc_timeout_s)
+        s.settimeout(timeout if timeout is not None else self.rpc_timeout_s)
         try:
             s.connect(self.socket_path)
             s.sendall(payload)
@@ -73,9 +78,8 @@ class EgressClient:
         return msg["result"]
 
     def _load_domains(self):
-        if self._domains is None:
-            self._domains = self._rpc("policy_get", {})["policy"].get("domains", {})
-        return self._domains
+        # 每次都向 daemon 取最新域名冊（政策熱重載即時生效，H0-03）
+        return self._rpc("policy_get", {})["policy"].get("domains", {})
 
     def infer_bucket(self, url: str) -> str:
         host = (urlparse(url).hostname or "").lower()
@@ -94,34 +98,69 @@ class EgressClient:
         raise EgressPolicy("no_bucket_map", f"{host!r} 不在域名冊，拒絕發出請求")
 
     # ---------- 主流程 ----------
+    MAX_REDIRECTS = 5
+
     def request(self, method: str, url: str, bucket: str | None = None,
                 op: str | None = None, timeout_s: float = 0.0,
                 trace_id: str | None = None, **kwargs) -> requests.Response:
-        if bucket is None:
+        # 域名綁定驗證：明示 bucket 也不能繞過域名冊（H0-03）
+        if bucket is not None and self.auto_bucket:
+            mapped = self.infer_bucket(url)
+            if mapped != bucket:
+                raise EgressPolicy("bucket_mismatch",
+                                   f"域名冊把 {url!r} 映射到桶 {mapped!r}，"
+                                   f"與明示 bucket={bucket!r} 不符")
+        elif bucket is None:
             if not self.auto_bucket:
                 raise EgressPolicy("no_bucket", "infer_bucket=False 時必須明示 bucket")
             bucket = self.infer_bucket(url)
         op = op or method.lower()
         tid = trace_id or self.default_trace_id
-        res = self._rpc("acquire", {"bucket": bucket, "op": op,
-                                    "timeout_s": timeout_s, "trace_id": tid})
-        if "deny" in res:
-            d = res["deny"]
-            cls = _DENY_MAP.get(d["reason"], EgressBlocked)
-            raise cls(d["reason"], f"egressd deny: {d['reason']}", d.get("retry_after_s"))
-        permit = res["permit"]
-        t0 = time.perf_counter()
-        try:
-            resp = self.session.request(method, url, **kwargs)
-        except Exception as e:
-            self._complete_quietly(permit["permit_id"], None, error=type(e).__name__)
-            raise
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        body = resp.content  # 讀盡 body 以回報 bytes，並讓呼叫端 content 就緒
-        self._complete_quietly(permit["permit_id"],
-                               {"http_status": resp.status_code,
-                                "latency_ms": round(elapsed_ms, 1), "bytes": len(body)})
-        return resp
+        kwargs.pop("allow_redirects", None)     # 重定向一律由本客戶端逐跳掌控
+        rpc_to = max(self.rpc_timeout_s, timeout_s + 10.0)   # RPC 不得比請求先逾時（H1-04）
+        hops = 0
+        while True:
+            # 每一跳都用「當下 URL」重新定桶→領證；未註冊的主機發不出請求
+            hop_bucket = self.infer_bucket(url) if self.auto_bucket else bucket
+            res = self._rpc("acquire", {"bucket": hop_bucket, "op": op,
+                                        "timeout_s": timeout_s, "trace_id": tid},
+                            timeout=rpc_to)
+            if "deny" in res:
+                d = res["deny"]
+                cls = _DENY_MAP.get(d["reason"], EgressBlocked)
+                raise cls(d["reason"], f"egressd deny: {d['reason']}", d.get("retry_after_s"))
+            permit_id = res["permit"]["permit_id"]
+            t0 = time.perf_counter()
+            try:
+                resp = self.session.request(method, url, allow_redirects=False, **kwargs)
+                body = resp.content   # 讀盡 body；讀取中途例外也要歸證（H0-03）
+            except Exception as e:
+                try:
+                    self._rpc("complete", {"permit_id": permit_id, "outcome": None,
+                                           "error": type(e).__name__}, timeout=rpc_to)
+                except Exception as ce:   # 歸證也失敗：留痕，但原網路例外仍是主例外
+                    print(f"[egressd_client] complete 失敗 permit={permit_id}: "
+                          f"{ce}（原例外 {e!r}）", file=sys.stderr)
+                raise
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            try:
+                self._rpc("complete", {
+                    "permit_id": permit_id,
+                    "outcome": {"http_status": resp.status_code,
+                                "latency_ms": round(elapsed_ms, 1),
+                                "bytes": len(body)},
+                    "error": None}, timeout=rpc_to)
+            except Exception as ce:
+                raise EgressComplete("complete_failed",
+                                     f"permit {permit_id} 歸證失敗：{ce}") from ce
+            if resp.is_redirect and "location" in resp.headers:
+                hops += 1
+                if hops > self.MAX_REDIRECTS:
+                    raise EgressPolicy("too_many_redirects",
+                                       f"重定向超過 {self.MAX_REDIRECTS} 跳")
+                url = urljoin(url, resp.headers["location"])
+                continue              # 下一跳重新定桶、重新領證，才准發出
+            return resp
 
     def _complete_quietly(self, permit_id, outcome, error=None):
         try:
