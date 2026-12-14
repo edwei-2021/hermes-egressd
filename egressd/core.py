@@ -52,6 +52,7 @@ class BucketState:
         self.opened_at_wall: float | None = None
         self.probe_outstanding = False
         self.active_probe_id: str | None = None   # 唯一有效探測證（H0-01）
+        self.give_up = False                      # 冷卻到 max_s 頂＝停探測等人工（H1-02）
         self.violations = 0
         self.counters = {"acquired": 0, "denied": 0, "throttle": 0,
                          "completed": 0, "errors": 0}
@@ -202,11 +203,11 @@ class Governor:
         """回傳 (reason, retry_after_s) 表拒絕；None 表可繼續。"""
         now = time.monotonic()
         if b.open_until is not None:
+            if b.cfg["protected"] or b.give_up:
+                # fail-closed／到頂：一律無倒數，等人工 breaker_reset（H1-02）
+                return ("breaker_open", -1.0)
             if now < b.open_until:
                 return ("breaker_open", round(b.open_until - now, 3))
-            if b.cfg["protected"]:
-                # fail-closed：永不自動半開，等人工 breaker_reset
-                return ("breaker_open", -1.0)
             if b.probe_outstanding:
                 return ("breaker_open", 0.5)   # 探測證在途，其餘一律候診
         if b.cfg.get("daily") and b.daily_used >= b.cfg["daily"]:
@@ -216,7 +217,7 @@ class Governor:
     def _try_issue(self, b: BucketState, op: str, trace_id) -> dict:
         now = time.monotonic()
         half_open_probe = (b.open_until is not None and now >= b.open_until
-                           and not b.cfg["protected"])
+                           and not b.cfg["protected"] and not b.give_up)
         if half_open_probe:
             b.probe_outstanding = True
             b.opened_at_wall = b.opened_at_wall  # 保留
@@ -355,15 +356,19 @@ class Governor:
     def _open_breaker(self, b: BucketState, reason: str):
         br = b.cfg["breaker"]
         b.level += 1
-        cooldown = min(float(br["base_s"]) * (2 ** (b.level - 1)), float(br["max_s"]))
-        cooldown *= (1.0 + self.rng.uniform(0.0, float(br["jitter"])))
+        raw = float(br["base_s"]) * (2 ** (b.level - 1))
+        if raw >= float(br["max_s"]):
+            b.give_up = True      # 冷卻到頂：之後停自動探測，只准人工 reset（H1-02）
+        cooldown = min(raw * (1.0 + self.rng.uniform(0.0, float(br["jitter"]))),
+                       float(br["max_s"]))    # jitter 後仍不得超過 max_s
         b.open_until = time.monotonic() + cooldown
         b.opened_at_wall = time.time()
         b.probe_outstanding = False
         b.active_probe_id = None
         b.throttles.clear()
         self.audit.emit("breaker_open", bucket=b.name, level=b.level,
-                        cooldown_s=round(cooldown, 3), reason=reason)
+                        cooldown_s=round(cooldown, 3), reason=reason,
+                        give_up=b.give_up)
 
     def _close_breaker(self, b: BucketState, via: str):
         if b.open_until is not None:
@@ -372,6 +377,7 @@ class Governor:
         b.level = 0
         b.probe_outstanding = False
         b.active_probe_id = None
+        b.give_up = False
         b.throttles.clear()
 
     # ---------- 查詢與管理 ----------
@@ -395,7 +401,8 @@ class Governor:
                                 "open_until_in_s": (round(b.open_until - now, 3)
                                                     if b.open_until and b.open_until > now else None),
                                 "protected": b.cfg["protected"],
-                                "probe_outstanding": b.probe_outstanding},
+                                "probe_outstanding": b.probe_outstanding,
+                                "give_up": b.give_up},
                     "daily": {"used": b.daily_used, "limit": b.cfg.get("daily"), "date": b.date},
                     "concurrency": {"in_use": b.active, "limit": int(b.cfg["concurrency"])},
                     "tokens": round(b.tokens, 3),

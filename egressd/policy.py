@@ -25,11 +25,15 @@ class PolicyError(Exception):
     """政策非法（錯誤分類：DENY_POLICY / bad_policy）。"""
 
 
-def _num(v, lo, hi, where):
+def _num(v, lo, hi, where, integer=False, hi_exclusive=False):
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         raise PolicyError(f"{where}: 需為數字，得到 {v!r}")
-    if not (lo <= v <= hi):
-        raise PolicyError(f"{where}: {v} 超出範圍 [{lo}, {hi}]")
+    ok = (lo <= v < hi) if hi_exclusive else (lo <= v <= hi)
+    if not ok:
+        raise PolicyError(f"{where}: {v} 超出範圍 [{lo}, {hi}"
+                          f"{')' if hi_exclusive else ']'}")
+    if integer and v != int(v):
+        raise PolicyError(f"{where}: 需為整數，得到 {v!r}")
     return float(v)
 
 
@@ -40,10 +44,10 @@ def _validate_breaker(d, where):
         if k not in BREAKER_KEYS:
             raise PolicyError(f"{where}: 未知鍵 {k!r}")
     if "window_s" in d: _num(d["window_s"], 0.1, 86400, f"{where}.window_s")
-    if "trip_count" in d: _num(d["trip_count"], 1, 10000, f"{where}.trip_count")
+    if "trip_count" in d: _num(d["trip_count"], 1, 10000, f"{where}.trip_count", integer=True)
     if "base_s" in d: _num(d["base_s"], 0.05, 7 * 86400, f"{where}.base_s")
     if "max_s" in d: _num(d["max_s"], 0.05, 30 * 86400, f"{where}.max_s")
-    if "jitter" in d: _num(d["jitter"], 0.0, 5.0, f"{where}.jitter")
+    if "jitter" in d: _num(d["jitter"], 0.0, 1.0, f"{where}.jitter", hi_exclusive=True)
 
 
 def validate(policy: dict) -> dict:
@@ -72,13 +76,21 @@ def validate(policy: dict) -> dict:
             if k not in BUCKET_KEYS:
                 raise PolicyError(f"{where}: 未知鍵 {k!r}")
         _num(b.get("rate_per_min", -1), 0.0001, 1e6, f"{where}.rate_per_min")
-        if "burst" in b: _num(b["burst"], 1, 100000, f"{where}.burst")
-        if "concurrency" in b: _num(b["concurrency"], 1, 100000, f"{where}.concurrency")
-        if "daily" in b: _num(b["daily"], 1, 1e10, f"{where}.daily")
+        if "burst" in b: _num(b["burst"], 1, 100000, f"{where}.burst", integer=True)
+        if "concurrency" in b: _num(b["concurrency"], 1, 100000, f"{where}.concurrency", integer=True)
+        if b.get("daily") is not None:      # 省略或 null＝不限（SPEC §5）
+            _num(b["daily"], 1, 1e10, f"{where}.daily", integer=True)
         if "protected" in b and not isinstance(b["protected"], bool):
             raise PolicyError(f"{where}.protected: 需為布林")
         if "lease_s" in b: _num(b["lease_s"], 0.5, 86400, f"{where}.lease_s")
         if "breaker" in b: _validate_breaker(b["breaker"], f"{where}.breaker")
+        # 生效值（全域＋桶級覆寫後）的熔斷形状也要合法（H1-01）
+        eff = dict(DEFAULT_BREAKER)
+        eff.update(policy.get("breaker") or {})
+        eff.update(b.get("breaker") or {})
+        if float(eff["base_s"]) > float(eff["max_s"]):
+            raise PolicyError(f"{where}: breaker base_s({eff['base_s']}) "
+                              f"> max_s({eff['max_s']})")
 
     domains = policy.get("domains", {})
     if not isinstance(domains, dict):

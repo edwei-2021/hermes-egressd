@@ -81,10 +81,10 @@ def test_probe_error_and_5xx_close_breaker(daemon_factory):
 
 
 def test_breaker_escalation_caps_at_max_s(daemon_factory):
-    """連續探測失敗：冷卻 1→2→4（=max_s）後不再超過 max_s。"""
+    """連續探測失敗：冷卻 1→2→4（=max_s）；到頂 give_up＝停探測、等人工 reset（H1-02）。"""
     d = _breaker_daemon(daemon_factory, "br3", base_s=1.0, max_s=4.0)
-    _trip(d, "br3")
-    for expected_level, expect_hi in ((2, 2.05), (3, 4.05), (4, 4.05)):
+    _trip(d, "br3")                                  # level1, 冷卻 1s
+    for expected_level, expect_hi in ((2, 2.01), (3, 4.01)):
         open_in_s = d.result("state", {"bucket": "br3"})["breaker"]["open_until_in_s"]
         time.sleep(open_in_s + 0.1)
         pid = d.permit(bucket="br3")                  # 探測
@@ -93,6 +93,20 @@ def test_breaker_escalation_caps_at_max_s(daemon_factory):
         st = d.result("state", {"bucket": "br3"})
         assert st["breaker"]["level"] == expected_level
         assert st["breaker"]["open_until_in_s"] <= expect_hi
+    assert d.result("state", {"bucket": "br3"})["breaker"]["give_up"] is True
+
+    # 到頂後：就算冷卻到期也不自動半開，retry_after_s 一律 null
+    open_in_s = d.result("state", {"bucket": "br3"})["breaker"]["open_until_in_s"]
+    time.sleep(open_in_s + 0.2)
+    deny = d.acquire(bucket="br3")["deny"]
+    assert deny["reason"] == "breaker_open"
+    assert deny["retry_after_s"] is None
+    assert "breaker_half_open" not in d.events()[-3:]
+
+    d.result("breaker_reset", {"bucket": "br3", "reason": "到頂後人工解封"})
+    st = d.result("state", {"bucket": "br3"})
+    assert st["breaker"]["open"] is False and st["breaker"]["give_up"] is False
+    d.complete(d.permit(bucket="br3"))                # 人工解後恢復正常證
 
 
 def test_protected_fail_closed_needs_manual_reset(daemon_factory):
@@ -117,6 +131,19 @@ def test_protected_fail_closed_needs_manual_reset(daemon_factory):
     assert p["probe"] is False                        # 直接恢復正常證
     d.complete(p["permit_id"])
     assert "breaker_reset" in d.events()
+
+
+def test_protected_retry_null_during_cooldown(daemon_factory):
+    """H1-02：protected 桶從熔斷那一刻起就不給數字倒數（要人工 reset）。"""
+    d = daemon_factory(policy=base_policy(buckets={
+        "pcb": {"rate_per_min": 60000, "burst": 50, "protected": True,
+                "breaker": {"window_s": 60, "trip_count": 2,
+                            "base_s": 5.0, "max_s": 9.0, "jitter": 0}}}))
+    _trip(d, "pcb")                                   # 剛熔斷，還在冷卻中
+    deny = d.acquire(bucket="pcb")["deny"]
+    assert deny["reason"] == "breaker_open"
+    assert deny["retry_after_s"] is None              # 冷卻期內也不給倒數
+    assert deny["protected"] is True
 
 
 def test_window_s_outside_window_no_trip(daemon_factory):
