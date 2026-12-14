@@ -12,7 +12,7 @@
 | 項目 | 值 |
 |------|-----|
 | 本機工作樹（現在就在這裡） | `~/Rebuild202612/hermes-egressd/` |
-| 規劃遠端 repo | `edwei-2021/hermes-egressd`（**public**，Ed 12-14 定案開發 repo 全公開；**尚未建立**，待 Ed 點頭随 P2 開工建立並推 main） |
+| 遠端 repo（已上線） | **https://github.com/edwei-2021/hermes-egressd**（public，main＝`feb1703`） |
 | 上層對應計畫 | `~/Rebuild202612/REBUILD-PLAN.md` §4「GitHub 檔案結構」：本 repo 即其中 `hermes-egressd/` 一棵；需求檔對應 `specs/`、口徑在 L5 repo |
 
 目錄結構（repo 根）：
