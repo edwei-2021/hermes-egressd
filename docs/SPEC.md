@@ -401,3 +401,30 @@ python -m venv .venv && .venv/bin/pip install pyyaml requests pytest
 | 稽核完整性 | `test_every_audit_event_emitted`（12 事件全觸發）, `test_audit_lines_are_valid_json_with_ts` | — |
 
 已知未測（誠實聲明，供審查者補刀）：多進程同時 `breaker_reset` 的競態細節、`closed` Ring 期滿 2000 筆後的 late-complete 邊緣、socket 權限（0660/0600）在跨群組使用者下的實際 OS 層拒斥（目前測到的是權限位與方法面隔離，非多使用者環境）、崩潰後治理狀態持久化（H0-02，設計稿階段）。
+
+## 13. 瀏覽器 sidecar 契約（H0-04∕H0-05；本節為契約，實作隨 P5 落地）
+
+Playwright 抓取不走 `egressd_client`（它是 requests 系），改經**瀏覽器 sidecar**，契約如下：
+
+### 13.1 結構
+
+* L4 起一個 **loopback HTTP(S) proxy**（僅綁 127.0.0.1），Chromium 以 `--proxy-server` 掛它；**不做 TLS 攔截**（Ed 紅線）：HTTPS 只做 CONNECT 轉發，proxy 看得到「連到哪個 host:port」，看不到路徑∕內容。
+* 每個 browser context 帶 **session tag**（HTTP header 注入），proxy 以 tag 對應到「這條 session 目前准用哪些桶∕許可證」。
+* `launch(..., service_workers="block")`：SW 會繞過 proxy 直連，一律封殺，避免治理旁路。
+
+### 13.2 治理規則
+
+* **領證粒度＝每筆實際 HTTP 請求**：proxy 對每個到在册主機的請求（含 subresources）向 daemon `acquire`；deny 就回本地錯誤∕斷連，請求不外出。
+* **熔斷歸證用真狀態碼**：以 Playwright `requestfinished`∕`requestfailed` 事件的真實 response status∕錯誤歸證（`complete`）；**HTTPS CONNECT 成功絕不當 200**——CONNECT 只證明通道建立，狀態碼一律等事件。
+* 事件遲於請求完成抵達是常態（pipeline 併發），歸證以 request URL＋session tag 配對 permit；配不上 → 走 ANOMALY。
+
+### 13.3 ANOMALY 邊界（誠實聲明）
+
+proxy 內**可分辨**且只記不擋的事件（`egressd` audit 之外另檔，前綴 `ANOMALY`）：
+
+| 事件 | 定義 |
+|---|---|
+| `ANOMALY untagged` | 經 proxy 但無 session tag 的請求 |
+| `ANOMALY unpermitted` | 有 tag、但該請求配不到任何有效 permit∕桶（含在册主機但治理未覆蓋的路徑） |
+
+**看不到的（老實寫）**：繞過 proxy 的直連（未掛 proxy 的程式、WebRTC∕QUIC 旁路）、HTTPS 的路徑∕query∕內容。L0 的覆蓋宣稱只到「經 proxy 的連線層」，不吹牛全覆蓋。P5 出口測試需把上面兩類 ANOMALY 在本地 fixture 瀏覽器實際觸發出來。
