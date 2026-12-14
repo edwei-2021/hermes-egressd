@@ -51,6 +51,7 @@ class BucketState:
         self.open_until: float | None = None         # 熔斷開啟至（monotonic）
         self.opened_at_wall: float | None = None
         self.probe_outstanding = False
+        self.active_probe_id: str | None = None   # 唯一有效探測證（H0-01）
         self.violations = 0
         self.counters = {"acquired": 0, "denied": 0, "throttle": 0,
                          "completed": 0, "errors": 0}
@@ -146,6 +147,7 @@ class Governor:
                                      "trace_id": p.get("trace_id")})
                 if p["probe"]:
                     b.probe_outstanding = False
+                    b.active_probe_id = None
                 self.audit.emit("lease_expired", bucket=b.name, permit_id=pid,
                                 trace_id=p.get("trace_id"))
 
@@ -220,6 +222,7 @@ class Governor:
             b.opened_at_wall = b.opened_at_wall  # 保留
             self.audit.emit("breaker_half_open", bucket=b.name)
             permit = self._issue(b, op, trace_id, probe=True, use_token=False)
+            b.active_probe_id = permit["permit_id"]
             return {"permit": permit}
         rate = b.cfg["rate_per_min"] / 60.0
         b.tokens = min(float(b.cfg["burst"]), b.tokens + (now - b.last_refill) * rate)
@@ -305,6 +308,17 @@ class Governor:
             probe = rec.get("probe", False)
             b.closed.appendleft(rec)
             b.counters["completed"] += 1
+            if probe and permit_id != b.active_probe_id:
+                # 過期世代的探測結果：只留稽核，絕不动当前熔斷（H0-01）
+                if error is not None:
+                    b.counters["errors"] += 1
+                elif hs == 429:
+                    b.counters["throttle"] += 1
+                elif hs is not None and hs >= 500:
+                    b.counters["errors"] += 1
+                self.audit.emit("probe_stale", bucket=b.name, permit_id=permit_id,
+                                http_status=hs, error=error, late=late or None)
+                return {"ok": True, "late": late, "probe_stale": True}
             if error is not None:
                 b.counters["errors"] += 1
                 if probe:
@@ -346,6 +360,7 @@ class Governor:
         b.open_until = time.monotonic() + cooldown
         b.opened_at_wall = time.time()
         b.probe_outstanding = False
+        b.active_probe_id = None
         b.throttles.clear()
         self.audit.emit("breaker_open", bucket=b.name, level=b.level,
                         cooldown_s=round(cooldown, 3), reason=reason)
@@ -356,6 +371,7 @@ class Governor:
         b.open_until = None
         b.level = 0
         b.probe_outstanding = False
+        b.active_probe_id = None
         b.throttles.clear()
 
     # ---------- 查詢與管理 ----------
