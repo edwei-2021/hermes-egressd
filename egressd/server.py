@@ -39,6 +39,11 @@ class Handler(socketserver.StreamRequestHandler):
 class EgressdServer(socketserver.ThreadingUnixStreamServer):
     allow_reuse_address = True
     daemon_threads = True
+    # 監聽佇列：socketserver 預設 5——實測 16 個同時 connect 即 EAGAIN（外部
+    # 合規包 hermes-l0-conformance 打出來）。本 server 是 threading-accept，
+    # 秒速清佇列，128 只涵蓋「瞬時一起敲門」的呼叫端突發（L4 平行 worker 上限
+    # 數十倍的安全餘裕；Linux somaxconn 預設 ≥128，再多也只是丟 SYN 重傳）。
+    request_queue_size = 128
 
     def __init__(self, path: str, governor, methods=DATA_METHODS, mode=0o660):
         if os.path.exists(path):

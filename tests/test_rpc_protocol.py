@@ -203,3 +203,38 @@ def test_policy_get_fields(daemon):
     assert len(p["hash"]) == 8
     assert "fixture" in p["policy"]["buckets"]
     assert p["policy"]["domains"]["127.0.0.1"] == "fixture"
+
+
+# ---------- 併發連線容量 ----------
+
+def test_concurrent_connect_backlog(daemon):
+    """24 個同時 connect 全要成功：backlog 若用預設 5 會 EAGAIN（合規包實測）。"""
+    import socket
+    import threading
+
+    results = []
+    barrier = threading.Barrier(24)
+
+    def one():
+        barrier.wait(timeout=5)
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+                c.settimeout(5)
+                c.connect(daemon.sock)
+                c.sendall(b'{"id": 1, "method": "health", "params": {}}\n')
+                buf = b""
+                while not buf.endswith(b"\n"):
+                    chunk = c.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+            results.append(b'"status"' in buf)
+        except OSError:
+            results.append(False)
+
+    threads = [threading.Thread(target=one) for _ in range(24)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert sum(results) == 24, "併發連線被 listen backlog 擋掉"
