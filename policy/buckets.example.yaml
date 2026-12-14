@@ -1,0 +1,27 @@
+# 政策檔樣板：速度參數唯一來源（複製為 buckets.yaml 後套用）
+# 嚴禁寫入任何密鑰／個資；需要 token 的站，在這裡只寫環境變數「名稱」，
+# 由抓取端自己讀檔，L0 全程不碰密鑰。
+version: 1
+lease_s: 120
+breaker:            # 全域熔斷預設（Ed 12-13 定案：6h 起跳、48h 到頂等人工）
+  window_s: 60
+  trip_count: 2
+  base_s: 21600
+  max_s: 172800
+  jitter: 0.2
+buckets:
+  fixture:
+    rate_per_min: 60000     # 本地測試桶：測試專用，正式政策不得出現
+    burst: 100
+    concurrency: 8
+    daily: 100000
+  # 591:
+  #   rate_per_min: 6
+  #   burst: 2
+  #   concurrency: 1
+  #   daily: 3000
+  #   protected: true       # 被鎖過一次的站：fail-closed，人工確認才解
+domains:
+  127.0.0.1: fixture
+  # www.591.com.tw: 591
+  # *.sinyi.com.tw: sinyi   # 萬用字元＝該母域名全部子站

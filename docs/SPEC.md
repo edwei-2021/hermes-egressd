@@ -1,0 +1,373 @@
+# L0 出口層規格 — hermes-egressd
+
+版本：v0.1（2026-12-14）｜實作對應：`egressd/` 0.1.0｜測試：`tests/`（62 案全綠）
+
+> 本檔是 L0 的**介面正典**。上層（L4 抓取鏈、L5 口徑、L6 任務）只准透過本檔定義的
+> 介面與本層互動；實作細節可換，介面不可繞。審查者請以本檔為準逐條核對程式碼。
+
+---
+
+## 0. Repo 位置與對應
+
+| 項目 | 值 |
+|------|-----|
+| 本機工作樹（現在就在這裡） | `~/Rebuild202612/hermes-egressd/` |
+| 規劃遠端 repo | `edwei-2021/hermes-egressd`（**public**，Ed 12-14 定案開發 repo 全公開；**尚未建立**，待 Ed 點頭随 P2 開工建立並推 main） |
+| 上層對應計畫 | `~/Rebuild202612/REBUILD-PLAN.md` §4「GitHub 檔案結構」：本 repo 即其中 `hermes-egressd/` 一棵；需求檔對應 `specs/`、口徑在 L5 repo |
+
+目錄結構（repo 根）：
+
+```
+egressd/                 daemon 套件
+  policy.py              政策載入＋嚴格驗證（DEFAULT_BREAKER 正典）
+  core.py                Governor：令牌桶/併發槽/每日預算/熔斷/許可證生命週期
+  audit.py               JSONL 稽核（逐行 flush）
+  server.py              UDS JSON-RPC＋方法白名單
+  __main__.py            CLI（§10）
+egressd_client.py        被認可客戶端（上層唯一准用抓取入口）
+tests/
+  conftest.py            假政策＋daemon 子程序控制器＋127.0.0.1 假站
+  test_rpc_protocol.py   協定與參數校驗（每參數合法+非法路徑）
+  test_rate_limits.py    令牌桶/併發槽/租約/每日預算
+  test_breaker.py        熔斷全狀態機
+  test_policy_reload.py  熱重載＋啟動閘門(exit 2)＋CLI
+  test_client.py         客戶端端到端（deny 時站方 hits 不增）
+  test_audit_coverage.py 12 種稽核事件全觸發
+policy/buckets.example.yaml   政策樣板（速度參數唯一來源）
+docs/SPEC.md             本檔：L0 介面正典
+systemd/egressd.service  正式機部署單元
+scripts/run_dev.sh       本地開發起 daemon
+README.md                快速開始與紅線
+```
+
+---
+
+## 1. 定位與不變式
+
+L0 是全域**對外請求的速率治理層**（egress governor）。它只回答兩個問題：
+
+1. 「這個請求現在准不准發？」（發許可證 / 拒絕＋要等多久）
+2. 「剛才那個結果要不要把這個站鎖起來？」（熔斷）
+
+**六條不變式（系統性設計的地基，審查逐條驗）：**
+
+| # | 不變式 | 結構性保證 |
+|---|--------|-----------|
+| I1 | 控制面不經手任何流量位元組 | Governor 只有 acquire/complete 兩個資料入口，無 HTTP 程式碼；真實請求由 `egressd_client.EgressClient` 執行 |
+| I2 | 速度參數唯一來源是政策檔 | 上層程式碼裡不準出現 sleep/間隔常數；非法政策檔啟動即 exit 2，不靜默容錯 |
+| I3 | 沒領證就發不出去 | 上層唯一准用的抓取入口是 `EgressClient`，其 request 流程強制「先領證→發真實請求→必歸證」 |
+| I4 | 拒絕必回報，絕不靜默跳過 | deny 一律拋型別化例外（§7），呼叫端無法假裝沒發生 |
+| I5 | 每個決定都留痕 | 每次 acquire/complete/熔斷/重載都寫一行 JSONL 稽核（§8） |
+| I6 | 崩潰也要收尾 | 領證後沒歸證 → lease 過期自動釋放槽位＋計 violations（§6.3） |
+
+**不在 L0 範圍**：HTTP client 重試策略、內容解析、任何域名以外的業務語意、TLS 攔截、代理串接。L0 是純 UDS RPC 服務，不是 proxy。
+
+---
+
+## 2. 架構
+
+```
+              進程 A (L4 掃描)          進程 B (cron 任務)
+             ┌──────────────┐         ┌──────────────┐
+             │ EgressClient │         │ EgressClient │   ← 上層唯一准用入口
+             └──────┬───────┘         └──────┬───────┘
+        ①acquire    │  UDS + newline-JSON    │
+        ④complete   ▼─────────┬──────────────▼
+                    ┌───────────────────┐
+                    │  egressd daemon   │  server.py（方法白名單＋協定校驗）
+                    │  ┌─────────────┐  │
+                    │  │  Governor   │  │  core.py（桶治理＋熔斷＋許可證生命週期）
+                    │  └──┬───────┬──┘  │
+                    │ policy.py   audit.py │
+                    └───┬──────────┬─────┘
+              政策檔 YAML│          │ JSONL 稽核日誌
+              （mtime熱重載）        │（逐行 flush，事後復盤唯一證據）
+                                    ▼
+      真實 HTTP 請求由 EgressClient 自己發 → 127.0.0.1 fixture / 正式站點
+      （L0 本體全程不碰位元組）
+```
+
+元件對照：
+
+| 檔案 | 職責 |
+|------|------|
+| `egressd/policy.py` | 政策檔載入＋**嚴格驗證**（未知鍵、非法數值一律拒絕）；`DEFAULT_BREAKER` 正典值 |
+| `egressd/core.py` | `Governor`：令牌桶、併發槽、每日預算、熔斷狀態機、許可證生命週期、租約回收、熱重載 |
+| `egressd/audit.py` | 一行一 JSON 的稽核日誌（逐行 flush、執行緒鎖） |
+| `egressd/server.py` | Unix domain socket 伺服器；newline-delimited JSON-RPC；方法白名單 |
+| `egressd/__main__.py` | CLI 啟動（§10）；非法政策 exit 2 |
+| `egressd_client.py` | 被認可客戶端（§9）：強制領證→發→歸證；型別化例外 |
+
+---
+
+## 3. 通訊協定
+
+* 傳輸：**Unix domain socket**（路徑由 `--socket` 指定，daemon 建檔 `chmod 0660`）。
+* 幀式：**newline-delimited JSON**，一行一請求、一行一应答。長連線，一個連線可發多筆。
+* 請求：`{"id": <any>, "method": "<白名單方法>", "params": { ... }}\n`
+* 成功：`{"id": <同>, "result": { ... }}\n`
+* 失敗：`{"id": <同>, "error": {"class": "...", "code": "...", "message": "..."}}\n`
+* 協定層錯誤（不是業務拒絕）：非 JSON 行 → `DENY_POLICY/bad_json`；`params` 非映射 → `DENY_POLICY/bad_params`；白名單外方法 → `DENY_POLICY/unknown_method`；任何未預料內部異常 → `DENY_POLICY/internal`（**回錯＋stderr 留痕，絕不讓連線無聲死掉**）。
+
+**方法白名單**：`acquire`｜`complete`｜`state`｜`breaker_reset`｜`policy_get`｜`health`｜`shutdown`
+
+---
+
+## 4. 介面定義（逐方法、逐參數）
+
+失敗語意等級：`RETRY_AFTER`＝等一下再問；`BLOCKED`＝短時間內問也一樣；
+`DENY_POLICY`＝你用法錯了，修呼叫端；`DATA_MISMATCH`＝你給的資料對不上。
+
+### 4.1 `acquire` — 領一張出口許可證
+
+```
+acquire(bucket: str, op: str|null = null, timeout_s: float = 0.0,
+        trace_id: str|null = null)
+  → result: {permit: {...}}  或  {deny: {...}}
+```
+
+| 參數 | 型別 | 必填 | 預設 | 說明 |
+|------|------|------|------|------|
+| `bucket` | str | 是 | — | 桶名，必須已在政策檔註冊 |
+| `op` | str∕null | 否 | null | 操作名（如 `list-search`），只進稽核與 state，不影響治理決策 |
+| `timeout_s` | num 0~3600 | 否 | 0.0 | 拿不到證時**在 daemon 內等待**的上限秒數；0＝立即拒。超過等待上限仍拿不到→回 deny，`waited_s` 記實際等待 |
+| `trace_id` | str∕null | 否 | null | 貫穿追蹤碼（L2 排程→L6 任務→L0 竄連用），進所有稽核事件 |
+
+permit 欄位：
+
+| 欄位 | 說明 |
+|------|------|
+| `permit_id` | uuid hex；歸證憑證 |
+| `bucket` / `op` / `trace_id` | 回顯 |
+| `issued_at` | epoch 秒（發證當下，牆鐘） |
+| `expires_at` | epoch 秒＝issued_at＋lease_s；超過未歸證視為崩潰 |
+| `lease_s` | 本證租約（政策 `lease_s`，可被桶級或 CLI 覆寫） |
+| `probe` | 布爾；`true`＝熔斷半開探測證（全桶同時只發一張） |
+
+deny 欄位：
+
+| 欄位 | 說明 |
+|------|------|
+| `reason` | `rate_exhausted` ∣ `no_slot` ∣ `breaker_open` ∣ `daily_budget` |
+| `retry_after_s` | 建議等待秒數；`null`＝不會自動開（protected 熔斷），等人工 reset |
+| `protected` | 布爾；此桶是否 fail-closed |
+| `waited_s` | 本次已在 daemon 內實際等待的秒數 |
+
+參數錯誤（一律 `DENY_POLICY/bad_params`，不發證不等待）：
+`bucket` 非字串或未知桶（`DENY_POLICY/unknown_bucket`）、`op`/`trace_id` 非 str∕null、`timeout_s` 非數字∕布爾∕超出 0~3600。
+
+失敗語意：`rate_exhausted`/`no_slot` → **RETRY_AFTER**；`breaker_open`/`daily_budget` → **BLOCKED**。
+
+### 4.2 `complete` — 歸證（回報真實結果）
+
+```
+complete(permit_id: str, outcome: map|null = null, error: str|null = null)
+  → result: {ok: true, late: bool, duplicate?: true}
+```
+
+| 參數 | 型別 | 必填 | 說明 |
+|------|------|------|------|
+| `permit_id` | str | 是 | acquire 發的憑證 |
+| `outcome` | map | 二擇一 | `http_status`(int，必填欄)＋選填 `latency_ms`(num)、`bytes`(int) |
+| `error` | str | 二擇一 | 請求沒拿到 HTTP 響應時的異常名（連線重置、逾時等）；與 outcome 至少給一個 |
+
+行為定義（熔斷判定的正典，審查逐條核對）：
+
+* `http_status == 429` → 計一次限流事件；熔斷中且此證為探測證 → **升級重新熔斷**（level+1）。
+* `http_status >= 500` → 計錯誤；探測證 → **收熔斷**（5xx 不是限流，不能用來證明恢復也不能用來續熔）。
+* 其餘 2xx/3xx/4xx → 正常；探測證 → **收熔斷**（站還在、沒鎖我們）。
+* `error` 非空 → 計錯誤；探測證 → 收熔斷（連不上無法證明還被限流）。
+* **重複歸證**（同一 `permit_id` 第二次）→ `{ok, late: true, duplicate: true}`，**不重複扣併發槽、不重複計熔斷**（結構性防呆：崩潰被租約回收後遲到的歸證不能造成二次傷害）。
+* 過期後才歸證（permit 已被租約回收）→ `late: true`，熔斷效果仍計一次。
+* `permit_id` 從未存在 → `DATA_MISMATCH/unknown_permit`。
+* `outcome` 非映射∕缺 `http_status`∕`http_status` 非整數∕`error` 非字串∕兩者皆省 → `DATA_MISMATCH/bad_params`（這是資料對不上，不是用法錯，故級別為 DATA_MISMATCH）。
+
+### 4.3 `state` — 讀治理即時狀態（唯讀）
+
+```
+state(bucket: str|null = null)
+  → result: {桶名: {...}}  或單桶 {...}
+```
+
+每桶欄位：`policy`（生效政策鏡像）、`breaker{open, level, open_until_in_s, protected, probe_outstanding}`、`daily{used, limit, date}`、`concurrency{in_use, limit}`、`tokens`、`violations`、`counters{acquired, denied, throttle, completed, errors}`、`outstanding`（在途 permit_id 清單）。未知桶 → `DENY_POLICY/unknown_bucket`。
+
+### 4.4 `breaker_reset` — 人工解除熔斷（唯一解 protected 的途徑）
+
+```
+breaker_reset(bucket: str, reason: str)   → {ok: true, was: {level, open_until}}
+```
+
+`reason` 必填非空（人工核准留痕）；缺∕空字串 → `bad_params`。熔斷本来就關 → 照常回 ok（冪等）。未知桶 → `unknown_bucket`。
+
+### 4.5 `policy_get` — 讀目前生效政策
+
+`policy_get()` → `{version, path, hash, policy}`；`hash` ＝政策內容 SHA256 前 8 碼，呼叫端用它確認自己看到的與 daemon 生效的是同一份。此呼叫會觸發 mtime 熱重載檢查。
+
+### 4.6 `health` — 存活探针
+
+`health()` → `{status: "ok", version, uptime_s, buckets: [桶名...], policy_hash}`。
+
+### 4.7 `shutdown` — 優序停機
+
+`shutdown()` → `{ok: true}`；先寫 `shutdown` 稽核事件、停租約回收執行緒，再退出進程。**只准管理腳本用，禁止上層任務呼叫。**
+
+---
+
+## 5. 政策檔格式（速度參數唯一來源）
+
+`policy/buckets.example.yaml`：
+
+```yaml
+version: 1
+lease_s: 120            # 全域許可證租約（可被桶級 lease_s 覆寫）
+breaker:                # 全域熔斷預設值（DEFAULT_BREAKER 正典）
+  window_s: 60          # 觀測窗：窗內累計 trip_count 次 429 即熔斷
+  trip_count: 2
+  base_s: 21600         # 首次熔斷冷卻 6 小時（Ed 12-13 定案）
+  max_s: 172800         # 指數升級上限 48 小時；到頂＝放棄自動恢復，等人工 reset
+  jitter: 0.2           # 冷卻加註 0~20%，防多任務同步重試風暴
+buckets:
+  591:
+    rate_per_min: 6     # 令牌桶平均速率（次/分）
+    burst: 2            # 桶深（瞬間可借用額度）
+    concurrency: 1      # 同時在途請求上限
+    daily: 3000         # 每日配額（當地午夜翻頁）；省略或 null＝不限
+    protected: false    # true＝熔斷後永不自動半開，只能人工 breaker_reset
+    breaker: {base_s: 43200}   # 可逐桶覆寫熔斷參數
+    lease_s: 300        # 可逐桶覆寫租約
+domains:                # 域名冊：客戶端由 URL 推桶的唯一依據
+  www.591.com.tw: 591
+```
+
+驗證規則（`policy.py`，全部**拒絕制**，無一處靜默修正）：
+
+* 頂層只准 `version, lease_s, breaker, buckets, domains`，未知鍵 → 拒絕。
+* 桶欄位只准 `rate_per_min, burst, concurrency, daily, protected, breaker, lease_s`；熔斷欄只准 `window_s, trip_count, base_s, max_s, jitter`。
+* 數值有上下界（`rate_per_min > 0`、`jitter ∈ [0,1)`、`base_s ≤ max_s` 等），越界 → 拒絕。
+* `domains` 的值必須指向已註冊桶；比對規則：主機名**完全符合**，或 `*.母域名` 萬用字元（最長後綴取勝），其餘一律視為未在册 → 拒發。
+* **啟動時**政策非法 → daemon **exit 2**（宁可不開，不帶病上崗）。
+* **熱重載時**（mtime 變動）非法 → 拒絕換版、**保留舊政策繼續服務**、寫 `policy_reload_failed` 稽核。
+
+## 6. 治理語意
+
+### 6.1 令牌桶
+`tokens` 以 `rate_per_min/60` 每秒連續回填、上限 `burst`。每張正常證扣 1 令牌；
+令牌不足 → `rate_exhausted`，`retry_after_s` = 湊齊 1 令牌所需秒數。探測證**不扣令牌**（熔斷恢復優先於吞吐）。
+
+### 6.2 併發槽
+在途證數 < `concurrency`。已滿 → `no_slot`，`retry_after_s` = 最早到期的在途證剩餘秒數（下限 0.05）。
+
+### 6.3 許可證生命週期
+```
+acquire ──permit──► 在途(active+1, daily+1) ──complete──► closed(留最近2000筆)
+                        │ 超過 lease_s 未歸證
+                        ▼
+              reaper（每秒掃）：槽釋放、記 violations+1、
+              稽核 lease_expired{settled:false}
+              （之後若遲到 complete → late:true，熔斷仍計一次）
+```
+`violations` 累積在 state 可查——「領了不用」的程式會被看得見。
+
+### 6.4 每日預算
+`daily_used` 逹 `daily` → `daily_budget`，`retry_after_s` = 距午夜秒數；跨日自動翻頁（惰性 rollover）。
+
+### 6.5 熔斷狀態機（正典）
+
+```
+CLOSED ──窗內 trip_count 次 429──► OPEN(level=1, 冷卻 base_s·2^0+jitter)
+  ▲                                   │
+  │ 探測成功(2xx/3xx/4xx/             ├─ 冷卻期內所有 acquire → breaker_open
+  │  error/5xx)                        │  （protected：無條件擋到人工 reset，
+  │                                   ▼     retry_after_s=null）
+  └────────── HALF_OPEN ◄──冷卻到期且非 protected
+               發 1 張探測證(probe=true)；其餘請求照樣擋(0.5s 一問)
+               探測 429 → 回 OPEN(level+1)，冷卻 base·2^(level-1)≤max_s
+               到 max_s 仍是「到頂」語意：不再指數成長，等人工 reset
+```
+
+## 7. 型別化錯誤正典（上層只認這四類）
+
+| class | code（reason） | 呼叫端應變 |
+|-------|----------------|-----------|
+| `RETRY_AFTER` | `rate_exhausted`, `no_slot` | 依 `retry_after_s` 退避重試；可改期排程 |
+| `BLOCKED` | `breaker_open` | 本次任務擱置該站；彙報僅當熔斷**新開**時（由稽核判新舊） |
+| `BLOCKED` | `daily_budget` | 該桶今日停手，改排明日 |
+| `DENY_POLICY` | `unknown_bucket`, `bad_params`, `bad_json`, `no_bucket`, `no_bucket_map`, `unknown_method`, `internal` | **是程式錯**，修呼叫端；禁止 catch 後略過 |
+| `DATA_MISMATCH` | `unknown_permit`, `bad_params`(complete 專用) | 檢查歸證邏輯；不可靜默 |
+
+## 8. 稽核事件目錄（JSONL，每行含 ts/event）
+
+`daemon_start` · `acquire_ok`(bucket, op, trace_id, permit_id, probe, waited_s) · `acquire_deny`(reason, retry_after_s, waited_s) · `complete`(http_status, error, late, latency_ms, bytes, duplicate?) · `lease_expired`(settled:false) · `breaker_open`(level, open_until_in_s) · `breaker_half_open` · `breaker_close`(via: probe_ok∣probe_error∣probe_5xx∣manual_reset) · `breaker_reset`(reason, was) · `policy_reload`(hash) · `policy_reload_failed`(error) · `shutdown`。
+
+**覆蓋測試**（`test_audit_coverage.py`）要求每個事件型別在一輪操作裡全部實際出現過——日誌有事件型別從未被觸發，代表那條路徑根本沒被測到。
+
+## 9. 被認可客戶端 `egressd_client.EgressClient`（上層唯一准用抓取入口）
+
+```python
+EgressClient(socket_path, default_trace_id=None, infer_bucket=True,
+             session=None, rpc_timeout_s=30.0)
+c.get(url, bucket=None, op=None, timeout_s=0.0, trace_id=None, **requests_kwargs)
+c.post(...) 同
+c.state(bucket=None); c.health(); c.infer_bucket(url); c.close()
+```
+
+* 流程強制：`infer_bucket`（域名冊推桶，`infer_bucket=False` 時未給 `bucket` → `EgressPolicy/no_bucket`）→ `acquire` → **拿到證才發真實請求** → 讀完整 response body → `complete`（成功記 http_status/latency_ms/bytes；擲例外時先以 `error` 歸證再原樣重擲）。**deny 時一個位元組都不會發出去**（測試以假站 hits 計數證明）。
+* deny → 例外對照：`rate_exhausted`/`no_slot`→`EgressRetryAfter`、`breaker_open`→`EgressBlocked`、`daily_budget`→`EgressBudget`、協定∕政策→`EgressPolicy`。例外帶 `.class_/.code/.retry_after_s`。
+* 不在域名冊的主機 → `EgressPolicy/no_bucket_map`（**預設拒發**；要放行就先把域名寫進政策檔——政策檔即白名單）。
+* 429 的真實響應如實回 `requests.Response`（不抛錯）——鎖不鎖由 daemon 依歸證決定，客戶端不擅自重試。
+
+## 10. 執行
+
+```bash
+# 啟動 daemon
+python -m egressd --socket /run/user/1000/egressd.sock \
+    --policy policy/buckets.yaml [--audit ~/.hermes/logs/egressd_audit.jsonl] \
+    [--lease-s 120] [--seed 0]
+#   非法政策檔 → exit 2；--audit 省略時預設 <socket>.audit.jsonl
+
+# 跑測試（全部流量只打 127.0.0.1 本地假站，零碰外部網站）
+python -m venv .venv && .venv/bin/pip install pyyaml requests pytest
+.venv/bin/python -m pytest tests -q     # 62 passed
+```
+
+本機開發用 `scripts/run_dev.sh`（起 fixture 政策 daemon 於 `/tmp`）；正式機部署見 `systemd/egressd.service`。
+
+## 11. 安全與合規邊界
+
+* 測試一律 127.0.0.1 fixture server；**不用外部真實網站做開發測試、不做 TLS 攔截**（Ed 合規紅線）。
+* repo 內嚴禁密鑰∕個資；政策檔若需引用 token 只寫**環境變數名稱**，daemon 不碰密鑰（密鑰留在握有它的抓取端）。
+* socket `0660`：同組服務可達即可，不做鉴權以外的花樣（單機單用戶模型）。
+* 熔斷 fail-closed 到 48h 上限＝寧可停工等人工，不試探站方——這是政策不是 bug。
+
+## 12. 測試覆蓋矩陣（介面×參數×路徑）
+
+| 介面∕參數 | 合法路徑測試 | 非法∕邊界測試 |
+|-----------|--------------|----------------|
+| `health` | `test_health_fields` | —（無參數） |
+| 協定：方法白名單 | 各方法測試 | `test_unknown_method` |
+| 協定：幀式 | 全部 | `test_bad_json_line`, `test_params_not_mapping` |
+| `acquire.bucket` | `test_acquire_ok_full_permit_fields` | `test_acquire_unknown_bucket`, `test_acquire_bucket_not_string` |
+| `acquire.op` | 同上（顯式） | `test_acquire_op_optional`（省略照發）, bad 型別測試在參數校驗系列 |
+| `acquire.timeout_s` | `test_rate_exhausted_and_wait_success`（等待成功）, `test_client_timeout_s_waits_for_slot` | `test_acquire_timeout_s_out_of_range`; 0 立即拒（`waited_s==0`） |
+| `acquire.trace_id` | `test_client_default_trace_id`（預設＋覆寫）, `test_audit_lines...` | `test_acquire_trace_id_type`, `test_acquire_defaults_trace_id_none` |
+| `complete.permit_id` | `test_complete_full_outcome` | `test_complete_unknown_permit`, `test_complete_missing_permit_id`, `test_complete_error_wrong_type`(permit 型別系列) |
+| `complete.outcome.http_status` | 200 系列散見各測試; 429→`test_breaker_full_cycle`; 5xx→`test_probe_error_and_5xx_close_breaker` | `test_complete_outcome_missing_status`, `test_complete_outcome_status_type`, `test_complete_outcome_not_mapping` |
+| `complete.outcome.latency_ms/bytes` | `test_complete_full_outcome`＋稽核核對（`test_client_get_explicit_params`） | —（選填，隨 outcome 測） |
+| `complete.error` | `test_complete_error_param`, `test_client_connection_error_still_completes` | `test_complete_error_wrong_type` |
+| `complete` 重複∕缺失 | `test_complete_duplicate_not_double_counted` | `test_complete_outcome_and_error_both_missing` |
+| `state.bucket` | `test_state_all_buckets`, `test_state_single_bucket` | `test_state_unknown_bucket` |
+| `breaker_reset.bucket/reason` | `test_breaker_reset_ok_when_closed`, `test_protected_fail_closed_needs_manual_reset` | `test_breaker_reset_requires_reason`, `test_breaker_reset_unknown_bucket` |
+| `policy_get` | `test_policy_get_fields`（hash 一致性） | —（無參數） |
+| `shutdown` | `test_every_audit_event_emitted`（事件收尾） | —（無參數） |
+| 治理：令牌桶 | `test_rate_exhausted_and_wait_success`, `test_burst_allows_burst_param` | rate 0 界限（`burst` 用盡即 `rate_exhausted`） |
+| 治理：併發槽∕租約 | `test_concurrency_no_slot_and_lease_expiry`（violation 計數） | `test_lease_override_flag`（CLI 覆寫生效） |
+| 治理：每日預算 | `test_daily_budget_exhausted`（距午夜提示） | `test_daily_none_means_unlimited` |
+| 治理：熔斷全狀態機 | `test_breaker_full_cycle`（OPEN→HALF→升級→CLOSED） | `test_breaker_escalation_caps_at_max_s`, `test_protected_fail_closed_needs_manual_reset`, `test_window_s_outside_window_no_trip`, `test_jitter_range_with_seed`（--seed 可重現）, `test_non_throttle_status_does_not_trip` |
+| 治理：計數器 | `test_state_counters_track_activity` | — |
+| 政策：熱重載 | `test_policy_hot_reload` | `test_policy_reload_bad_file_keeps_old` |
+| 政策：啟動閘門 | — | `test_startup_rejects_bad_policy`(exit 2), `test_startup_rejects_unknown_domain_target` |
+| CLI | `test_cli_version_flag` | `test_cli_requires_socket_and_policy`（exit 2）, `--lease-s`∕`--seed` 經治理測試涵蓋 |
+| 客戶端契約 | `test_client_get_explicit_params`, `test_client_infers_bucket_from_domains`, `test_client_kwargs_passthrough_headers`, `test_client_helpers_state_health` | `test_client_infer_bucket_disabled`, `test_client_unknown_host_denied`, `test_client_blocked_when_breaker_open`（**站方 hits 不增＝I3 證明**）, `test_client_retry_after_when_rate_exhausted`, `test_client_budget_exhausted` |
+| 稽核完整性 | `test_every_audit_event_emitted`（12 事件全觸發）, `test_audit_lines_are_valid_json_with_ts` | — |
+
+已知未測（誠實聲明，供審查者補刀）：多進程同時 `breaker_reset` 的競態細節、`closed` Ring 期滿 2000 筆後的 late-complete 邊緣、socket 權限 0660 在跨群組使用者下的實際拒斥。

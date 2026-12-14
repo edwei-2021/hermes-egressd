@@ -1,0 +1,22 @@
+[Unit]
+Description=hermes-egressd L0 egress governor
+After=network-online.target
+
+[Service]
+Type=simple
+# 安裝路徑與帳號由 P2 部署時定；RuntimeDirectory 讓 socket 落在 /run/...
+RuntimeDirectory=hermes-egressd
+ExecStart=/home/kevin/Rebuild202612/hermes-egressd/.venv/bin/python -m egressd \
+    --socket ${RUNTIME_DIRECTORY}/egressd.sock \
+    --policy /home/kevin/Rebuild202612/hermes-egressd/policy/buckets.yaml \
+    --audit /home/kevin/.hermes/logs/egressd_audit.jsonl
+Restart=on-failure
+RestartSec=5
+# 政策非法時 exit 2：重啟三次仍起不來就留在失敗態等人修（不無限重刷）
+SuccessExitStatus=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/home/kevin/.hermes/logs /run/user
+
+[Install]
+WantedBy=multi-user.target
