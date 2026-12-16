@@ -23,7 +23,8 @@ import uuid
 from collections import deque
 
 from . import __version__, INTERFACE_VERSION
-from .policy import load as policy_load, PolicyError
+from .policy import load as policy_load, PolicyError, canonical_sha256
+from .gate import GateState, fx
 from .statestore import (NullStore, StateError,          # noqa: F401 再匯出 StateError
                          EV_ACQ, EV_BRK, EV_CMP, EV_DEN, EV_LXP, EV_THR)
 
@@ -84,8 +85,15 @@ class Governor:
         self.policy, self.policy_hash = self._load(strict=True)
         self.state: dict[str, BucketState] = {}
         self._build_states()
+        # H1-05：全域出口閘（l0.2）。RESTORED/啟用在 store.load 內的開機矩陣決定
+        self.gate = GateState()
         # H0-02：決策即落盤。未給 state-dir → NullStore（行為同 v0.2）
         self.store = store or NullStore()
+        self.policy_sha256 = canonical_sha256(self.policy)
+        if (self.policy.get("egress_gate") is not None
+                and isinstance(self.store, NullStore)):
+            raise StateError(
+                "corrupt", "啟用出口閘未設定 state-dir：決策狀態無法持久，拒絕啟動")
         self.store.load(self)
         self.started_at = time.time()
         audit.emit("daemon_start", version=__version__, policy_hash=self.policy_hash)
@@ -112,6 +120,13 @@ class Governor:
                 self.state[name] = BucketState(name, cfg)
             else:
                 self.state[name].cfg = cfg
+        self.policy_sha256 = canonical_sha256(self.policy)
+
+    def _install_effective_policy(self, pol: dict):
+        """GEP 重放/reload 一律完整套用記錄的 effective 政策（提案 §8：
+        只比哈希不足以重建；退役世代重建＝第 5 步）。"""
+        self.policy = pol
+        self._build_states()
 
     def default_lease(self) -> float:
         return float(self.policy["lease_s"])
@@ -224,6 +239,11 @@ class Governor:
 
     def _try_issue(self, b: BucketState, op: str, trace_id) -> dict:
         now = time.monotonic()
+        # H1-05 拒證分階段：全局令牌在桶令牌/探測名額之前（SPEC §6.7.3）。
+        # 全局無水時不設探測旗、不扣桶令牌——探測名額不白耗。
+        if self.gate.enabled and not self.gate.can_grant(now):
+            return {"wait": ("global_rate_exhausted",
+                             max(0.05, round(self.gate.seconds_to_next(now), 3)))}
         half_open_probe = (b.open_until is not None and now >= b.open_until
                            and not b.cfg["protected"] and not b.give_up)
         if half_open_probe:
@@ -259,17 +279,27 @@ class Governor:
         b.active += 1
         b.daily_used += 1
         b.counters["acquired"] += 1
+        # H1-05：每張已提交證恰扣全局一次（含探測證）。同鎖窗內已先行
+        # can_grant 檢查；失敗＝不變式被破壞，fail closed。
+        gate_fields: dict = {}
+        if self.gate.enabled:
+            if not self.gate.try_debit(now=time.monotonic()):
+                raise StateError("corrupt", "全域閘扣帳不一致（不變式破坏）")
+            gate_fields = {"e": self.gate.epoch, "g": fx(self.gate.tokens)}
         # H0-02：領證即落盤（tk＝當下桶水位＋換算 wall 的補充基準）
         self.store.append(EV_ACQ, b=b.name, id=pid, p=probe,
                           exp=permit["expires_at"],
                           tk=[round(b.tokens, 6),
                               round(time.time() - (time.monotonic()
-                                                   - b.last_refill), 3)])
+                                                   - b.last_refill), 3)],
+                          **gate_fields)
         return permit
 
     def _deny(self, b: BucketState, deny, waited0) -> dict:
         reason, retry_after = deny
         b.counters["denied"] += 1
+        if reason == "global_rate_exhausted" and self.gate.enabled:
+            self.gate.denied += 1     # gate_state.denied：只計全局水拒證
         out = {"deny": {"reason": reason,
                         "retry_after_s": (None if retry_after < 0 else round(retry_after, 3)),
                         "protected": bool(b.cfg["protected"]),

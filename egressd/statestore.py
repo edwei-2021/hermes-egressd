@@ -23,18 +23,38 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import time
 from collections import deque
 
-STATE_VERSION = "l0.1"
+from . import gate as _gate
+from .gate import GateState, fx, unfx
+from .policy import canonical_sha256
+
+STATE_VERSIONS = ("l0.1", "l0.2")     # 載入准許；寫入一律 l0.2（l0.1 走遷移）
+STATE_VERSION = "l0.2"
+INTENT_NAME = "transition-intent.json"
 
 # 事件型別（單字元，省體積）
-EV_ACQ, EV_DEN, EV_CMP, EV_THR, EV_BRK, EV_LXP = "a", "d", "c", "t", "B", "x"
+EV_ACQ, EV_DEN, EV_CMP, EV_THR, EV_BRK, EV_LXP, EV_GEP = "a", "d", "c", "t", "B", "x", "G"
 
-FSYNC_KINDS = {EV_BRK}
+FSYNC_KINDS = {EV_BRK, EV_GEP}
 COMPACT_LINES = 50_000
 COMPACT_SECS = 900.0
 COMPACT_CHECK_EVERY = 256
+
+
+def _w2m(mono: float, wall: float, t_w):
+    """牆鐘時間戳 → 本進程 monotonic 基準（重放用）。"""
+    return None if t_w is None else mono - (wall - float(t_w))
+
+
+def _fsync_dir(dir_path: str) -> None:
+    fd = os.open(dir_path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 class StateError(Exception):
@@ -88,6 +108,8 @@ class StateStore:
         self.lines = 0          # 快照後的日誌行數
         self.last_snap = time.time()
         self._fsync_b = 0       # 熔斷事件 fsync 計數（除錯用）
+        self._gep_epochs: set[int] = set()   # 本輪重放見到的 GEP epoch
+        self._needs_migration = False        # l0.1 快照 → 首個快照改寫 l0.2
 
     # ---------------- 寫入路徑 ----------------
     def _journal(self):
@@ -106,6 +128,91 @@ class StateStore:
             os.fsync(j.fileno())        # 熔斷轉換：代價可接受（設計稿 §5）
             self._fsync_b += 1
         self.lines += 1
+
+    # ---------------- l0.2：轉換意圖＋GEP（提案 §8 邊界） ----------------
+    def _intent_path(self):
+        return os.path.join(self.dir, INTENT_NAME)
+
+    def write_intent(self, meta: dict):
+        """原子意圖檔：寫新檔 → fsync → replace → fsync 目錄。"""
+        tmp = self._intent_path() + ".new"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(json.dumps(meta, sort_keys=True))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self._intent_path())
+            _fsync_dir(self.dir)
+        except OSError as e:
+            raise StateError("io", f"轉換意圖寫入失敗：{e}")
+
+    def read_intent(self):
+        p = self._intent_path()
+        if not os.path.exists(p):
+            return None
+        try:
+            with open(p, encoding="utf-8") as f:
+                meta = json.load(f)
+            assert isinstance(meta, dict) and "epoch" in meta \
+                and "sha256" in meta and "action" in meta
+            return meta
+        except (OSError, ValueError, AssertionError) as e:
+            raise StateError("corrupt", f"轉換意圖損壞（拒服待修）：{e}")
+
+    def clear_intent(self):
+        p = self._intent_path()
+        try:
+            if os.path.exists(p):
+                os.unlink(p)
+                _fsync_dir(self.dir)
+        except OSError as e:
+            raise StateError("io", f"轉換意圖清除失敗：{e}")
+
+    def transition(self, gov, action: str, *, sha256: str, effective: dict,
+                   post_tokens):
+        """epoch 轉換唯一通道：intent → GEP(fsync) → 記憶體效果 → 清 intent。
+
+        模糊寫入（任何一步失敗）→ journal_ok=False 並向上抛（fail-closed）。
+        enable 起新 epoch 從滿新 burst；reload 挾到 clamp 後餘額；disable 落 null。
+        """
+        g = gov.gate
+        if action not in ("enable", "reload", "disable"):
+            raise ValueError(f"未知轉換動作 {action!r}")
+        epoch = g.epoch + 1
+        gate_cfg = effective.get("egress_gate")
+        if action != "disable":
+            if gate_cfg is None:
+                raise ValueError("啟用/重載需 effective.egress_gate")
+            gate_rec = {"rate": float(gate_cfg["rate_per_min"]),
+                        "burst": int(gate_cfg["burst"]),
+                        "post_tokens": fx(post_tokens)}
+        else:
+            gate_rec = None
+        self.write_intent({"epoch": epoch, "sha256": sha256, "action": action})
+        try:
+            self.append(EV_GEP, epoch=epoch, action=action,
+                        policy_sha256=sha256, effective_policy=effective,
+                        gate=gate_rec)
+        except StateError:
+            g.journal_ok = False
+            gov.audit.emit("gate_journal_failed", action=action, epoch=epoch)
+            raise
+        if action == "disable":
+            g.disable(sha256, epoch)
+        else:
+            if gate_cfg is None:
+                raise ValueError("啟用/重載需 effective.egress_gate")
+            g.enable(gate_cfg["rate_per_min"], gate_cfg["burst"],
+                     sha256, epoch)
+            g.tokens = float(post_tokens)     # reload：clamp 後水位
+            g.last_refill = time.monotonic()
+        gov._install_effective_policy(effective)
+        self.clear_intent()
+        gov.audit.emit({"enable": "gate_enabled", "reload": "gate_reloaded",
+                        "disable": "gate_disabled"}[action],
+                       epoch=epoch, policy_sha256=sha256,
+                       post_tokens=None if post_tokens is None
+                       else fx(post_tokens))
 
     def compact_check(self, gov):
         if self.lines and (
@@ -142,7 +249,17 @@ class StateStore:
                 "closed": [dict(r) for r in b.closed],
             }
         return {"state_version": STATE_VERSION, "ts_w": round(wall, 3),
-                "seq_applied": self.seq, "buckets": buckets}
+                "seq_applied": self.seq, "buckets": buckets,
+                "gate": self._serialize_gate(gov, mono, wall)}
+
+    def _serialize_gate(self, gov, mono: float, wall: float):
+        g = gov.gate
+        return {"epoch": g.epoch, "enabled": g.enabled, "denied": g.denied,
+                "sha256": g.policy_sha256, "rate": g.rate_per_min,
+                "burst": g.burst,
+                "tokens": None if g.tokens is None else fx(g.tokens),
+                "refill_w": None if g.tokens is None
+                            else wall - (mono - g.last_refill)}
 
     def write_snapshot(self, gov, truncate_journal: bool):
         snap_path = os.path.join(self.dir, "state.json")
@@ -169,12 +286,14 @@ class StateStore:
 
     # ---------------- 載入路徑 ----------------
     def load(self, gov):
+        file_pol = gov.policy                 # 現行政策檔＝服務基準
+        intent = self.read_intent()           # 損壞即 corrupt（拒服）
         snap = self._load_snapshot()
         base_seq = 0
         if snap is not None:
             base_seq = int(snap.get("seq_applied", 0))
             self._apply_snapshot(gov, snap)
-        events, tail_dropped = self._read_journal()
+        events, tail = self._read_journal()
         applied = 0
         for ev in events:
             if ev["s"] <= base_seq:
@@ -185,13 +304,66 @@ class StateStore:
                        events[-1]["s"] if events else 0)
         self.snap_seq = base_seq
         self.lines = applied
-        if tail_dropped:
-            self.audit.emit("journal_tail_dropped", dropped=tail_dropped)
+        if tail:
+            # 末行截斷的舊丟棄規則（H0-02）**僅在**無待決 intent 且末行
+            # 不屬 GEP 時成立——部分 GEP 絕不可當普通尾巴丟（提案 §8）。
+            if intent is not None or re.search(rb'"t"\s*:\s*"G"', tail):
+                raise StateError(
+                    "corrupt", "存在待決轉換意圖或不完整的 GEP 末行："
+                               "拒絕啟服，保留檔案待人工判定")
+            self.audit.emit("journal_tail_dropped", dropped=len(tail))
         self.audit.emit("state_replay", snapshot=snap is not None,
                         lines=applied, seq=self.seq)
         # 跨日重放收尾：換日則歸零 daily（當日續算是設計要求）
         for b in gov.state.values():
             gov._rollover(b)
+        # l0.1 快照遷移：重放完成、GEP 之前，先原子改寫 l0.2（提案 §8）
+        if self._needs_migration:
+            self.write_snapshot(gov, truncate_journal=False)
+            self._needs_migration = False
+            self.audit.emit("state_migrated", to_version=STATE_VERSION)
+        self._gate_boot(gov, intent, file_pol)
+
+    def _gate_boot(self, gov, intent, file_pol):
+        """開機六態矩陣（提案 §8）＋保守 rebase。socket 開啟前跑完。
+
+        重放期間 gov.policy 會被 GEP 記錄態暫時覆蓋（重建用）；服務基準
+        一律回到現行政策檔，再決定是否轉換。
+        """
+        g = gov.gate
+        gov.policy = file_pol
+        gov._build_states()
+        if intent is not None:
+            if intent["epoch"] not in self._gep_epochs:
+                raise StateError(
+                    "corrupt",
+                    f"待決轉換意圖 epoch={intent['epoch']} 找不到相符的完整 "
+                    f"GEP：拒絕啟服，保留檔案待人工修復")
+            if g.policy_sha256 != intent.get("sha256"):
+                raise StateError("corrupt", "轉換意圖雜湊與已落帳 GEP 不一致")
+            self.clear_intent()
+        gate_cfg = gov.policy.get("egress_gate")
+        cur_sha = canonical_sha256(gov.policy)
+        if gate_cfg is not None:
+            if not g.enabled:
+                # 冷啟動啟用（epoch=1）或停用→啟用：新 epoch、滿新 burst
+                self.transition(gov, "enable", sha256=cur_sha,
+                                effective=gov.policy,
+                                post_tokens=float(gate_cfg["burst"]))
+            elif g.policy_sha256 != cur_sha:
+                # 檔改了：以記錄政策重放後，執行一次 staged reload
+                g.refill()
+                post = min(float(gate_cfg["burst"]), g.tokens)
+                self.transition(gov, "reload", sha256=cur_sha,
+                                effective=gov.policy, post_tokens=post)
+            else:
+                gov.audit.emit("gate_restored", epoch=g.epoch)
+        elif g.enabled:
+            # 政策檔拿掉閘：以新 epoch 停用（回滾正典＝新 epoch 停用）
+            self.transition(gov, "disable", sha256=cur_sha,
+                            effective=gov.policy, post_tokens=None)
+        # 保守 rebase：停機與牆鐘跳變一律不補水（提案 §8）
+        g.rebase_startup()
 
     def _load_snapshot(self):
         path = os.path.join(self.dir, "state.json")
@@ -202,21 +374,23 @@ class StateStore:
                 snap = json.load(f)
         except (OSError, ValueError) as e:
             raise StateError("corrupt", f"快照損壞（fail-closed 拒啟）：{e}")
-        if snap.get("state_version") != STATE_VERSION:
+        if snap.get("state_version") not in STATE_VERSIONS:
             raise StateError(
                 "corrupt",
-                f"快照 state_version={snap.get('state_version')!r} ≠ "
-                f"{STATE_VERSION!r}（schema 變更須經顯式遷移）")
+                f"快照 state_version={snap.get('state_version')!r} ∉ "
+                f"{list(STATE_VERSIONS)}（schema 變更須經顯式遷移）")
+        if snap.get("state_version") == "l0.1":
+            self._needs_migration = True
         return snap
 
     def _read_journal(self):
-        """回（事件列表, 丟棄的末行字數）。中損=corrupt；末行截斷=丟棄。"""
+        """回（事件列表, 未完成的末行 bytes）。中損=corrupt；末行由 load() 判定。"""
         if not os.path.exists(self.jpath):
-            return [], 0
+            return [], b""
         with open(self.jpath, "rb") as f:
             data = f.read()
         if not data:
-            return [], 0
+            return [], b""
         partial = b""
         if not data.endswith(b"\n"):
             idx = data.rfind(b"\n")
@@ -234,23 +408,35 @@ class StateStore:
                     "corrupt",
                     f"日誌第 {ln + 1} 行損壞（fail-closed 拒啟）：{e}")
             out.append(ev)
-        return out, (len(partial) if partial.strip() else 0)
+        return out, (partial if partial.strip() else b"")
 
     # ---------------- 事件重放 ----------------
     def _apply_snapshot(self, gov, snap):
         mono, wall = time.monotonic(), time.time()
-        def w2m(t_w):
-            return None if t_w is None else mono - (wall - float(t_w))
+        gblk = snap.get("gate")
+        if gblk:
+            g = gov.gate
+            g.epoch = int(gblk["epoch"])
+            g.enabled = bool(gblk["enabled"])
+            g.denied = int(gblk.get("denied", 0))
+            g.policy_sha256 = gblk.get("sha256")
+            g.rate_per_min = gblk.get("rate")
+            g.burst = gblk.get("burst")
+            tk = gblk.get("tokens")
+            g.tokens = None if tk is None else unfx(tk)
+            rw = gblk.get("refill_w")
+            g.last_refill = _w2m(mono, wall, rw) or mono
+        # 注意：快照桶索引屬「當前世代」（世代退役＝第 5 步）；l0.1 無 gate 塊＝停用態。
         for name, s in snap["buckets"].items():
             b = gov.state.get(name)          # 政策已刪的桶：忽略
             if b is None:
                 continue
             b.tokens = float(s["tokens"])
-            b.last_refill = w2m(s["refill_w"])
+            b.last_refill = _w2m(mono, wall, s["refill_w"])
             b.date = s["date"]
             b.daily_used = int(s["daily_used"])
             b.level = int(s["level"])
-            b.open_until = w2m(s["until_w"])
+            b.open_until = _w2m(mono, wall, s["until_w"])
             b.opened_at_wall = s.get("opened_at_w")
             b.probe_outstanding = bool(s["probe_out"])
             b.active_probe_id = s["active_probe"]
@@ -258,7 +444,7 @@ class StateStore:
             b.violations = int(s["violations"])
             b.counters.update(s["counters"])
             b.throttles = deque(
-                (t for t in (w2m(x) for x in s["throttles_w"]) if t is not None),
+                (t for t in (_w2m(mono, wall, x) for x in s["throttles_w"]) if t is not None),
                 maxlen=1024)
             b.permits = {}
             lease = b.lease_s(gov.default_lease())
@@ -275,7 +461,10 @@ class StateStore:
     def _apply_event(self, gov, ev):
         mono, wall = time.monotonic(), time.time()
         t = ev["t"]
-        b = gov.state.get(ev["b"])
+        if t == EV_GEP:
+            self._apply_gep(gov, ev, mono)
+            return
+        b = gov.state.get(ev.get("b"))
         if b is None:
             return
         if t == EV_ACQ:
@@ -294,6 +483,15 @@ class StateStore:
             if tk:
                 b.tokens = float(tk[0])
                 b.last_refill = mono - (wall - float(tk[1]))
+            # l0.2：帶 epoch＋發證後全局餘額（定點整數）；pre-gate 舊行無此欄
+            if "g" in ev:
+                if ev.get("e") != gov.gate.epoch:
+                    raise StateError(
+                        "corrupt",
+                        f"日誌 s={ev['s']}：acquire 引用未知 epoch "
+                        f"{ev.get('e')!r}（拒服待修）")
+                gov.gate.tokens = unfx(ev["g"])
+                gov.gate.last_refill = mono      # 其後才開始補水（保守）
         elif t == EV_DEN:
             b.counters["denied"] += 1
         elif t == EV_CMP:
@@ -343,6 +541,33 @@ class StateStore:
                 if ev.get("pr"):                # 探測證被收：清在途旗（與 live 一致）
                     b.probe_outstanding = False
                     b.active_probe_id = None
+
+    def _apply_gep(self, gov, ev, mono: float):
+        """完整 GEP 一律套用（hash 比對不足以取代）；epoch 必為連續遞增。"""
+        g = gov.gate
+        epoch = int(ev["epoch"])
+        if epoch != g.epoch + 1:
+            raise StateError(
+                "corrupt",
+                f"GEP epoch 序列非法：{epoch} ≠ {g.epoch + 1}"
+                f"（s={ev['s']}，疑跳號或日誌錯序）")
+        eff = ev["effective_policy"]
+        if not isinstance(eff, dict) or "buckets" not in eff:
+            raise StateError("corrupt", f"GEP s={ev['s']}：effective_policy 不完整")
+        gov._install_effective_policy(eff)
+        g.epoch = epoch
+        g.policy_sha256 = ev["policy_sha256"]
+        gate = ev.get("gate")
+        if gate is None:                          # disable
+            g.enabled, g.rate_per_min = False, None
+            g.burst, g.tokens = None, None
+        else:
+            g.enabled = True
+            g.rate_per_min = float(gate["rate"])
+            g.burst = int(gate["burst"])
+            g.tokens = unfx(gate["post_tokens"])
+            g.last_refill = mono
+        self._gep_epochs.add(epoch)
 
     @staticmethod
     def _count_outcome(b, ev):
