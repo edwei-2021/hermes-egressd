@@ -740,7 +740,8 @@ class Governor:
                         retry_after_s=retry_after,
                         waited_s=round(waited_s, 3))
         try:
-            self.store.append(EV_DEN, b=(b.name if b else "?"), r=reason)
+            self.store.append(EV_DEN, b=(b.name if b else "?"), r=reason,
+                              **self._gate_snap())
         except StateError:
             raise
         return {"deny": {"reason": reason, "retry_after_s": retry_after,
@@ -884,6 +885,17 @@ class Governor:
                           **gate_fields)
         return permit
 
+    def _gate_snap(self) -> dict:
+        """DEN 落盤的全域水位快照欄（與 ACQ 同式）。
+
+        deny 同樣發生在 refill 之後——事件即「當下餘額」的定點。
+        缺了它，journal 裡最後一個全局定點會停在更早的發證，
+        重播＋重啟保守重定基準後餘額偏低→假拒（kit legacy 抓到）。
+        """
+        if self.gate.enabled and self.gate.tokens is not None:
+            return {"e": self.gate.epoch, "g": fx(self.gate.tokens)}
+        return {}
+
     def _deny(self, b: BucketState, deny, waited0) -> dict:
         reason, retry_after = deny
         b.counters["denied"] += 1
@@ -895,7 +907,7 @@ class Governor:
                         "waited_s": round(self._now() - waited0, 3)}}
         self.audit.emit("acquire_deny", bucket=b.name, reason=reason,
                         retry_after_s=out["deny"]["retry_after_s"])
-        self.store.append(EV_DEN, b=b.name)
+        self.store.append(EV_DEN, b=b.name, **self._gate_snap())
         return out
 
     # ---------- 核心：complete ----------

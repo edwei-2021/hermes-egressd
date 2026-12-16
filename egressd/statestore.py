@@ -88,8 +88,11 @@ class NullStore:
 class StateStore:
     """journal＋snapshot 的單一寫入者。所有呼叫都在 Governor._lock 內。"""
 
-    def __init__(self, dir_path, audit, clock=time.time):
-        self.clock = clock    # 事件時刻基準（Governor 注入；預設實鐘）
+    def __init__(self, dir_path, audit, clock=None):
+        # clock=None 於**建構當下**解析 time.time：def 期預設值會
+        # 凍結舊引用，monkeypatch 時間模組（時鐘注入）無效
+        # （與引擎修正 B 同根因）。
+        self.clock = clock if clock is not None else time.time
         self.dir = str(dir_path)
         self.audit = audit
         try:
@@ -214,7 +217,10 @@ class StateStore:
             g.enable(gate_cfg["rate_per_min"], gate_cfg["burst"],
                      sha256, epoch)
             g.tokens = float(post_tokens)     # reload：clamp 後水位
-            g.last_refill = self.clock()
+            # 水位時刻是 gov 框架的單值欄位，必須寫 gov 同鐘
+            # （core.py 同鐘契約）；store 的 wall 單值直寫會讓常數
+            # 差永不抵消→reload 後補水凍結（kit legacy 抓到）。
+            g.last_refill = gov._now()
         gov._install_effective_policy(effective)
         self.clear_intent()
         gov.audit.emit({"enable": "gate_enabled", "reload": "gate_reloaded",
@@ -501,7 +507,7 @@ class StateStore:
         mono, wall = time.monotonic(), time.time()
         t = ev["t"]
         if t == EV_GEP:
-            self._apply_gep(gov, ev, mono)
+            self._apply_gep(gov, ev, mono, wall)
             return
         b = gov._resolve_bucket(ev.get("b"))   # §9：現行∕退役世代皆可對應
         if b is None:
@@ -534,9 +540,20 @@ class StateStore:
                         f"日誌 s={ev['s']}：acquire 引用未知 epoch "
                         f"{ev.get('e')!r}（拒服待修）")
                 gov.gate.tokens = unfx(ev["g"])
-                gov.gate.last_refill = mono      # 其後才開始補水（保守）
+                # 水位時刻須錨在**事件當下**（與快照 refill_w 同法）；
+                # 若錨在重播處理時刻，事件間距的補水會被整段抹除，
+                #  reload 費率情境重播後餘額偏低→假拒（legacy 抓到）。
+                gov.gate.last_refill = _w2m(mono, wall, float(ev["w"])) or mono
         elif t == EV_DEN:
             b.counters["denied"] += 1
+            if "g" in ev:                    # l0.2：拒證當下全域水位定點
+                if ev.get("e") != gov.gate.epoch:
+                    raise StateError(
+                        "corrupt",
+                        f"日誌 s={ev['s']}：deny 引用未知 epoch "
+                        f"{ev.get('e')!r}（拒服待修）")
+                gov.gate.tokens = unfx(ev["g"])
+                gov.gate.last_refill = _w2m(mono, wall, float(ev["w"])) or mono
         elif t == EV_CMP:
             pid = ev["id"]
             if ev.get("dup"):
@@ -585,7 +602,7 @@ class StateStore:
                     b.probe_outstanding = False
                     b.active_probe_id = None
 
-    def _apply_gep(self, gov, ev, mono: float):
+    def _apply_gep(self, gov, ev, mono: float, wall: float):
         """完整 GEP 一律套用（hash 比對不足以取代）；epoch 必為連續遞增。"""
         g = gov.gate
         epoch = int(ev["epoch"])
@@ -609,7 +626,9 @@ class StateStore:
             g.rate_per_min = float(gate["rate"])
             g.burst = int(gate["burst"])
             g.tokens = unfx(gate["post_tokens"])
-            g.last_refill = mono
+            # GEP 的 post_tokens 對應「寫入當下」，重播須錨回事件時間
+            # （同 ACQ 全域欄修法），否則 reload→重播補水區間失真。
+            g.last_refill = _w2m(mono, wall, float(ev["w"])) or mono
         self._gep_epochs.add(epoch)
 
     @staticmethod
