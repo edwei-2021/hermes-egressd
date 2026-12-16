@@ -456,6 +456,12 @@ class Governor:
                         return self._expire_waiter(w, now)
                     if self._scheduler_pass(now):
                         continue               # ready 續跑：跳過沉睡
+                    if w.state != "WAITING":
+                        # 本輪 pass 已讓我達終態（發證∕遣散∕到期）：
+                        # pass 回值只代表「預算用盡」，不含終態資訊，
+                        # 必須重讀狀態再決定沉睡，否則發證要拖到
+                        # 下次喚醒才送回（孤等候者情境拖到期限）。
+                        continue
                     self.cond.wait(self._next_wake(now))
         finally:
             with self.cond:
