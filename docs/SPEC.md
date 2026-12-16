@@ -1,6 +1,7 @@
 # L0 出口層規格 — hermes-egressd
 
-版本：v0.3（2026-12-15）｜實作對應：`egressd/` 0.1.0｜測試：`tests/`（92 案全綠）
+版本：v0.4（2026-12-16）｜實作對應：`egressd/` 0.1.0（代碼基線 `be94c23`；**H1-05 全域閘契約已發布（§6.7）、實作進行中**——進度見 `docs/IMPLEMENT-h1-05.md`）｜測試：`tests/`（repo 92 案全綠；`interface_version` 升 `l0.2` 隨 H1-05 實作生效，本輪先公布契約）
+> v0.4＝H1-05（全域出口閘＋DRR 公平仲裁）：採納外部整合提案為契約正典（`docs/reviews/2026-12-16-h1-05-consolidated-external-proposal.md`＋採納紀錄），新增 §6.7、§4.9、政策 `egress_gate`/`server` 段、退出碼 4、客戶端 `EgressAcquireUncertain`。設計与審查脈絡：`docs/DESIGN-global-gate.md` v5。
 > v0.2 為外部審查修訂輪：H0-01（過期探測隔離 probe_stale）、H0-03（逐跳領證、bucket 綁定域名冊、domains 唯讀方法）、H1-01（政策驗證邊界對齊）、H1-02（到頂 give_up、protected 一律 null）、H1-03（資料面/管理面雙 socket 分權）、H1-04（歸證失敗不靜默）。回滾點：tag `pre-review-fixes`。
 > v0.3 補上 H0-02（Ed 准，A 案）：治理狀態持久化——日誌＋快照、單寫鎖、fail-closed（§6.6）。設計依據：`docs/DESIGN-state-persistence.md`。
 > 2026-12-15：外部合規包 `hermes-l0-conformance`（倉庫外獨立 12 案：整形模型、in-process 佇列、真實 socket RPC）**全綠**；其併發案打出 listen backlog 缺陷——`request_queue_size` 5→128（commit `64a1dbc`），本倉庫以 `test_concurrent_connect_backlog` 釘死。
@@ -156,7 +157,7 @@ deny 欄位：
 
 | 欄位 | 說明 |
 |------|------|
-| `reason` | `rate_exhausted` ∣ `no_slot` ∣ `breaker_open` ∣ `daily_budget` |
+| `reason` | `rate_exhausted` ∣ `no_slot` ∣ `breaker_open` ∣ `daily_budget` ∣（l0.2，§6.7）`global_rate_exhausted` ∣ `queued_ahead` ∣ `queue_full` ∣ `wait_timeout` ∣ `gate_disabled` ∣ `bucket_removed` ∣ `daemon_shutdown` |
 | `retry_after_s` | 建議等待秒數；`null`＝不會自動開（protected 桶、或冷卻已到 `max_s` 頂 give_up），等人工 reset。**protected 桶從熔斷那一刻起一律 null**（H1-02） |
 | `protected` | 布爾；此桶是否 fail-closed |
 | `waited_s` | 本次已在 daemon 內實際等待的秒數 |
@@ -214,7 +215,7 @@ breaker_reset(bucket: str, reason: str)   → {ok: true, was: {level, open_until
 
 ### 4.6 `health` — 存活探针
 
-`health()` → `{status: "ok", version, interface_version, uptime_s, buckets: [桶名...], policy_hash}`。`interface_version`（現值 `l0.1`）是上層該認的版號：介面升級採「只加不改不刪」，上層启动時核對它。
+`health()` → `{status: "ok", version, interface_version, api_version?, uptime_s, buckets: [桶名...], policy_hash, gate?}`。`interface_version`（`l0.1`→H1-05 生效時 `l0.2`）是上層該認的版號：介面升級採「只加不改不刪」，上層啟動時核對它。l0.2 起另附 `api_version: "l0.2"` 別名欄與 `gate: {enabled, epoch, journal_ok}` 摘要（§6.7）。
 
 ### 4.7 `shutdown` — 優序停機
 
@@ -225,6 +226,14 @@ breaker_reset(bucket: str, reason: str)   → {ok: true, was: {level, open_until
 `domains()` → `{domains: {模式: 桶名}}`。客戶端**每跳**用它推桶（不做客戶端快取，政策熱重載即時生效）。只回域名冊，不含政策其他內容。
 
 註：`breaker_reset`∕`policy_get`∕`shutdown` 只存在於**管理面 socket（0600）**；在資料面呼叫回 `DENY_POLICY/method_not_allowed`（H1-03）。`breaker_reset` 同時清除 protected 與 give_up 態。
+
+### 4.9 `gate_state` — 讀全域出口閘狀態（資料面唯讀，l0.2）
+
+```
+gate_state()   → result: §6.7.4 之固定欄位集（啟用∕停用同形）
+```
+
+唯讀：不得補水、不得改寫任何水位（可回 `observed_at_wall_s` 供呼叫端自行推算展示值）。未知方法行為同協定。客戶端輔助：`EgressClient.gate_state()`。
 
 ---
 
@@ -338,19 +347,83 @@ CLOSED ──窗內 trip_count 次 429──► OPEN(level=1, 冷卻 base_s·2^0
 * 目錄權限 0700；落盤內容僅計數/時間/permit id——零 URL 零個資。
 * 未給 `--state-dir`（空字串）→ `NullStore`：行為與 v0.2 完全一致（向後相容）。
 
+## 6.7 全域出口閘＋DRR 公平仲裁（H1-05；介面 `l0.2`）
+
+> 契約全文正典＝`docs/reviews/2026-12-16-h1-05-consolidated-external-proposal.md`（外部整合提案，全案採納，採納紀錄同目錄）。本節是介面可見面的_normative 摘要_，兩者衝突以提案＋本節之交集為準並即刻修檔。設計決策脈絡：`docs/DESIGN-global-gate.md` v5。
+
+### 6.7.1 範圍與安全不變式
+* 全局閘只計**許可證**不計位元組；每張發出的證（含半開探測證）扣全局 1 令牌；普通證另扣桶令牌 1＋併發槽 1＋每日用量 1。探測證照舊跳過桶令牌、最多佔額外 1 槽。
+* 六條不變式（提案 §1）：①證未落帳（含 epoch）不對外回傳；②每張落帳證全局恰扣一次，deny/逾時/取消/重複歸證/唯讀 RPC 永不扣、歸證不退；③同一生效 epoch 內任意長度 T 視窗至多 `burst + rate/60 × T` 張（容忍浮點比較誤差、絕不多一整張；reload 另起包絡）；④同桶 WAITING 嚴格 FIFO、逾時∕取消恰好離隊一次；連續有需求∕合格∕未逾時的桶獲加權服務；⑤待證請求∕已接受連線∕解析緩衝∕工作緒∕回應緩衝**各自有界**且各有指定結果；⑥**acquire 回包遺失＝領證結果未確定**，client 絕不把斷線當成「沒發證」的證據。
+
+### 6.7.2 政策鍵與驗證（違規→exit 2；細節＝提案 §2）
+* `egress_gate`（缺席∕null＝停用）：`rate_per_min`∕`burst` 必填（rate ≤600000、**burst 嚴格整數** 1–1000000、bool∕NaN∕∞ 拒）；`max_waiters_total` 1–488 預設 256、`max_waiters_per_bucket` 1–total 預設 32（皆嚴格 int）。**僅約束 WAITING 紀錄**。
+* `server`（與閘啟用與否無關）：`max_workers`（啟用預設 280 且 ≥ total+24；停用預設 64）、`max_connections`（≥workers+1、預設 640∕128）、`line_read_timeout_s` 0.1–30 預設 5、`max_request_bytes` 1024–1048576 預設 65536、`max_response_bytes` 4096–8388608 預設 1048576。數值為**整個 daemon 跨兩個 socket 共用**。
+* 桶鍵∕域名鍵**必須是字串**（裸 `591:` 整數鍵→exit 2）；`gate_weight` 嚴格 int 1–100 預設 1（停用也驗證）。
+* **啟用閘時 `--state-dir ""` 非法（exit 2）**——持久化是閘的硬前提。熱重載改 `server.*` 容量或現有進程容量不足→回 `restart_required`、舊政策續跑。
+* 起手值 `480/min, burst 240`＝**experimental**（首 60 秒包絡上限 720 張），只能經實測政策審查變更，禁止寫死在 client 延遲裡。
+
+### 6.7.3 `acquire` 拒證分階段表（l0.2；第一命中即回，優先序＝提案 §3）
+`驗證∕退役桶 → 熔斷 → 每日預算 → 有界 schedule pass（先服務在先輪次）→ 同桶 FIFO∕較老合格輪次 → 全局令牌 → 桶令牌 → 槽`
+
+| reason | 條件 | retry_after_s | 客戶端類 |
+|---|---|---|---|
+| `queue_full` | 需排隊但 WAITING 容量已滿 | 0.5 | `EgressRetryAfter` |
+| `queued_ahead` | pass 預算（單次 64 張∕512 拜訪）用盡仍有合格舊輪次∕水，或同桶 FIFO 在後 | 0.5 | `EgressRetryAfter` |
+| `global_rate_exhausted` | 供完舊佇列後全局無水（含探測證無水：不佔探測名額） | 進位至補滿 1 令牌 | `EgressRetryAfter` |
+| `wait_timeout` | 排隊者自己的 deadline 到 | 0.5（`waited_s`＝實際等待） | `EgressRetryAfter` |
+| `gate_disabled`∕`daemon_shutdown` | 等待中被撤閘∕關機取消 | 0.5 | `EgressRetryAfter` |
+| `bucket_removed` | 等待中所在桶被政策移除 | `null` | `EgressBlocked` |
+| `server_overloaded`（**協定錯誤**非 deny） | 已解析請求配不到工作緒 | 0.5 | `EgressRetryAfter` |
+| `state_unavailable`（協定錯誤） | 決策中寫帳失敗（進程接著 exit 3） | — | `EgressBlocked`∕傳輸層未確定 |
+| 既有 `breaker_open`∕`daily_budget`∕`rate_exhausted`∕`no_slot` | 語意不動（`retry_after_s` 一律**進位**到 3 位小數，正值 ≥0.001） | | |
+
+* `timeout_s>0`：以上任何制約擋下且有佇列容量→排隊；`timeout_s=0`：回第一適用即時理由。**期限與發證同輪被看到→期限贏**。排隊期間遇硬熔斷∕預算→即刻以該拒由離隊。
+* 協定幀錯誤（首行逾時∕過長∕壞 JSON）→ `DENY_POLICY/bad_request|bad_json`（不可解析時 `id:null`）後關連線；回應過大→`DENY_POLICY/response_too_large`（能塞下精簡錯誤行時）後關連線。
+
+### 6.7.4 `gate_state()` 固定欄位集（啟用∕停用同形）
+啟用：`{enabled:true, epoch, rate_per_min, burst, tokens, denied, waiters_total, waiters{桶:數}, cursor_bucket, active_visit, journal_ok, observed_at_wall_s}`。
+停用：`{enabled:false, epoch(最後落帳值，僅未啟用過=0，單調), rate_per_min:null, burst:null, tokens:null, denied(跨停用保留), waiters_total:0, waiters:{}, cursor_bucket:null, active_visit:null, journal_ok:true, observed_at_wall_s}`。
+
+### 6.7.5 調度器契約（實作細則＝提案 §5∕§6；此處為行為正典）
+* 整數量子 DRR：拜訪跨通知∕跨補水**持久**（`active_bucket`∕`remaining_quantum`）；`cursor`＝上一**完成**拜訪；量子在拜訪開始恰好加一次，冗餘通知不加量子。
+* 本地不合格（桶令牌∕槽∕熔斷∕預算）→**丟棄**餘下量子、結束拜訪（v4「保留餘額」作廢）；公平宣稱僅適用於**持續本地合格**的桶。
+* pass 有界：單次 ≤64 發證∕512 拜訪，用盡→釋放鎖、立刻排下一次 pass（不經計時事件）；全環零進歩→等**未來**狀態改變事件。逾時優先於發證。
+* 喚醒：單一綁在治理鎖上的 `Condition`；生產者持鎖改狀態＋`notify_all`；計時只排「嚴格未來且會改變決策」的事件（全局補水僅當 <1 令牌且有輪次等它；槽滿走 complete∕租約；無可用事件＝無限等待）。全桶本地卡死∕全局滿水**不得**零延遲自旋。
+* 等待者狀態機：`WAITING→GRANTED|TIMED_OUT|CANCELLED|DENIED` 單向、鎖內、恰一次終態∕回包∕稽核；deadline 最小堆含**全部** WAITING（非隊頭照時逾時、自 FIFO 原位移除）；斷線偵測可提前清但正確性承諾只有 deadline∕關機清理。
+
+### 6.7.6 容量三層∕關機∕退出碼
+* WAITING 紀錄≤§6.7.2；已接受連線 FD≤`max_connections`（含 idle∕半行解析，不佔工作緒）；工作緒≤`max_workers` 且**先解析方法才配置**（selector 預准入；到頂→`server_overloaded` 尽力送、送不到＝傳輸失敗）。
+* 工作緒池劃分：acquire ≥`max_waiters_total+8`、complete 8、其餘資料∕管理方法 8；保留額未滿足前不得挪用。
+* 優雅關機：停接受→全部 WAITING 以 `daemon_shutdown` 取消→**排空 ≤2 秒**→最終快照＋關閉 store；全成才算成功。排空逾時→關剩餘連線（呼叫端可能見**結果未確定**的傳輸錯誤）並以**非零退出碼 4** 離開（禁止 `os._exit(0)` 掩蓋失敗快照；systemd `SuccessExitStatus` 維持 `2 3`，4＝告警）。
+* 退出碼總表：0 正常∕優退｜2 政策非法∕啟用閘無 state-dir｜3 狀態讀不懂∕鎖被佔∕帳寫失敗 fail-closed｜**4 排空逾時（新增）**。
+
+### 6.7.7 持久化（提案 §8∕§9 全文為準）
+* 政策 epoch 雜湊改**規範化 effective-policy JSON 的全 64 碼 SHA-256**（舊 8 碼前綴保留供相容）。
+* 完整 GEP 記錄：`{s,t:"G",w,epoch,action,policy_sha256,effective_policy,gate:{rate,burst,post_tokens}}`——可重放的**狀態切換**，不只是指針；啟用冷啟動先落帳 GEP(epoch=1) 再開 socket。每張 gated EV_ACQ 帶 `epoch`＋發證後全局餘額，**整數定點∕≥12 位小數**精度（舊 6 位宣稱作廢）。
+* **轉換意圖檔（intent）**：`寫入→fsync→rename→fsync 目錄` 後才 append GEP＋fsync，生效後清 intent。開機矩陣六態（提案 §8 表）；意圖檔與部分 GEP 不一致→**exit 3 拒服**（高頻末行截斷的舊丟棄規則僅在「無待決 intent」時適用）。
+* 保守重啟：重放重建最後全局餘額→鉗到新 burst→補水基準改**啟動時刻**（停機期間∕牆鐘跳變不補水）。完整 GEP 必**套用**，-hash 比對不足。
+* 桶身分＝`(name, generation)`：退役桶保留舊證∕closed 帳簿可一次結清（延遲歸證冪等；每代 closed 保留 24h∕2000 筆取先）、同名重加＝新世代、`complete(permit_id)` 走 permit→generation 索引；retired 世代 ≤1024。快照 `l0.2` 含全政策∕世代∕permit 索引；舊 `l0.1` 狀態以鎖內遷移器轉換（含未結清證的真實舊格式 fixture 測試）。回滾到舊二進位僅准「證全部結清＋測試過的反向轉換」。
+
+### 6.7.8 客戶端（l0.2）
+* 新拒由映射見 §6.7.3 表；協定錯誤新增 `server_overloaded→EgressRetryAfter`、`state_unavailable→EgressBlocked`。
+* **新增例外 `EgressAcquireUncertain`**（結果未確定）：acquire 傳輸層失敗∕回包遺失→丟擲此類、**絕不自動重試 acquire**、**無證絕不發 HTTP**；顯式應用層重試＝允許但必須文件化「可能多扣一張∕一條租約」。H1 範圍內 acquire **無冪等鍵**。
+* `complete` 依 permit_id 冪等，傳輸失敗可安全重試同 ID（Eviction 後 `unknown_permit` 屬正常，不會二次結清）。
+* 部署順序：先全量換 `l0.2` client→舊政策不動下遷移 daemon 狀態→再啟用閘（experimental 速率）；回滾路徑＝**以新 epoch 停用閘**，非降版。
+
 ## 7. 型別化錯誤正典（上層只認這四類）
 
 | class | code（reason） | 呼叫端應變 |
 |-------|----------------|-----------|
-| `RETRY_AFTER` | `rate_exhausted`, `no_slot` | 依 `retry_after_s` 退避重試；可改期排程 |
+| `RETRY_AFTER` | `rate_exhausted`, `no_slot`；（l0.2）`global_rate_exhausted`, `queued_ahead`, `queue_full`, `wait_timeout`, `gate_disabled`, `daemon_shutdown`, `server_overloaded`(協定) | 依 `retry_after_s` 退避重試；可改期排程 |
 | `BLOCKED` | `breaker_open` | 本次任務擱置該站；彙報僅當熔斷**新開**時（由稽核判新舊） |
 | `BLOCKED` | `daily_budget` | 該桶今日停手，改排明日 |
-| `DENY_POLICY` | `unknown_bucket`, `bad_params`, `bad_json`, `no_bucket`, `no_bucket_map`, `unknown_method`, `internal` | **是程式錯**，修呼叫端；禁止 catch 後略過 |
+| `BLOCKED` | （l0.2）`bucket_removed`, `breaker_circuit_open`(協定), `state_unavailable`(協定) | 擱置等政策∕狀態修復；其他桶照跑 |
+| `DENY_POLICY` | `unknown_bucket`, `bad_params`, `bad_json`, `no_bucket`, `no_bucket_map`, `unknown_method`, `internal`；（l0.2）`bad_bucket`, `bad_url`, `restart_required`, `response_too_large`, `bad_epoch` | **是程式錯**，修呼叫端；禁止 catch 後略過 |
 | `DATA_MISMATCH` | `unknown_permit`, `bad_params`(complete 專用) | 檢查歸證邏輯；不可靜默 |
 
 ## 8. 稽核事件目錄（JSONL，每行含 ts/event）
 
-`daemon_start` · `acquire_ok`(bucket, op, trace_id, permit_id, probe, waited_s) · `acquire_deny`(reason, retry_after_s, waited_s) · `complete`(http_status, error, late, latency_ms, bytes, duplicate?) · `probe_stale`(bucket, permit_id, http_status, error, late — 過期世代探測結果，H0-01) · `lease_expired`(settled:false) · `breaker_open`(level, cooldown_s, reason, give_up) · `breaker_half_open` · `breaker_close`(via: probe_ok∣probe_error∣probe_5xx∣manual_reset) · `breaker_reset`(reason, was) · `policy_reload`(hash) · `policy_reload_failed`(error) · `shutdown` · **狀態層（H0-02）**：`state_replay`(snapshot, lines) · `state_snapshot_written`(seq, journal_lines) · `journal_tail_dropped`(detail) · `second_instance_refused`(code, detail) · `state_corrupt`(code, detail) · `state_snapshot_failed`(code, detail)。
+`daemon_start` · `acquire_ok`(bucket, op, trace_id, permit_id, probe, waited_s) · `acquire_deny`(reason, retry_after_s, waited_s) · `complete`(http_status, error, late, latency_ms, bytes, duplicate?) · `probe_stale`(bucket, permit_id, http_status, error, late — 過期世代探測結果，H0-01) · `lease_expired`(settled:false) · `breaker_open`(level, cooldown_s, reason, give_up) · `breaker_half_open` · `breaker_close`(via: probe_ok∣probe_error∣probe_5xx∣manual_reset) · `breaker_reset`(reason, was) · `policy_reload`(hash) · `policy_reload_failed`(error) · `shutdown` · **狀態層（H0-02）**：`state_replay`(snapshot, lines) · `state_snapshot_written`(seq, journal_lines) · `journal_tail_dropped`(detail) · `second_instance_refused`(code, detail) · `state_corrupt`(code, detail) · `state_snapshot_failed`(code, detail)。**全域閘（l0.2，H1-05）**：`gate_epoch`(t:"G"；w, epoch, action, post_tokens) · gated `acquire_ok` 附 epoch∕post_tokens · `gate_waiter`(terminal: granted∕timed_out∕canceled:gate_disabled∕bucket_removed∕daemon_shutdown) · `gate_intent`(write∕clear) · `shutdown_finalized`∕`shutdown_drain_timeout`。
 
 **覆蓋測試**（`test_audit_coverage.py`）要求核心事件型別在一輪操作裡全部實際出現過——日誌有事件型別從未被觸發，代表那條路徑根本沒被測到。狀態層事件（`state_replay`、`journal_tail_dropped`、`second_instance_refused`、`state_corrupt`）屬崩潰／損毀路徑，由 `test_state_persistence.py` 各自實測觸發。
 
@@ -368,7 +441,8 @@ c.state(bucket=None); c.health(); c.infer_bucket(url); c.close()
 * **重定向正典（H0-03）**：客戶端一律 `allow_redirects=False`，自己逐跳處理（上限 `MAX_REDIRECTS=5`，超額 → `EgressPolicy/too_many_redirects`）。每一跳都用**當下 URL** 重新查域名冊→定桶→領證→歸證，才准發下一跳；A→B 重定向＝A 消費一張證、B 再領一張證；重導到**未註冊主機時第二跳請求根本不會發出**（測試證明）。呼叫端傳 `allow_redirects` 會被剝除。
 * **明示 `bucket` 不能繞過域名冊（H0-03）**：`auto_bucket` 開啟時，明示 bucket 與域名冊推得的桶不符 → `EgressPolicy/bucket_mismatch`，不領證不發請求。只有 `infer_bucket=False`（明示放棄域名驗證）才允許任意桶。
 * **歸證失敗不靜默（H1-04）**：成功請求後的 `complete` RPC 失敗 → 拋 `EgressComplete`（`DENY_POLICY` 級，chain 原因）；例外路徑的歸證失敗仍以原網路例外為主、stderr 留痕。RPC 逾時取 `max(rpc_timeout_s, timeout_s+10)`——**RPC 不得比請求先逾時**。
-* deny → 例外對照：`rate_exhausted`/`no_slot`→`EgressRetryAfter`、`breaker_open`→`EgressBlocked`、`daily_budget`→`EgressBudget`、協定∕政策→`EgressPolicy`。例外帶 `.class_/.code/.retry_after_s`。
+* deny → 例外對照：`rate_exhausted`/`no_slot`→`EgressRetryAfter`、`breaker_open`→`EgressBlocked`、`daily_budget`→`EgressBudget`、協定∕政策→`EgressPolicy`。例外帶 `.class_/.code/.retry_after_s`。**l0.2 增補（§6.7.8）**：`global_rate_exhausted`/`queued_ahead`/`queue_full`/`wait_timeout`/`gate_disabled`/`daemon_shutdown`/`server_overloaded`→`EgressRetryAfter`、`bucket_removed`/`state_unavailable`→`EgressBlocked`；**acquire 傳輸層失敗∕回包遺失→`EgressAcquireUncertain`（第五類，僅客戶端側）——結果未確定，絕不自動重試 acquire、無證絕不發 HTTP**；`complete` 同 permit_id 可安全重試。
+* 助手：`c.gate_state()`（l0.2，§4.9）；`c.health()` 於 l0.2 起帶 `api_version`∕`gate` 摘要。
 * 不在域名冊的主機 → `EgressPolicy/no_bucket_map`（**預設拒發**；要放行就先把域名寫進政策檔——政策檔即白名單）。
 * 429 的真實響應如實回 `requests.Response`（不抛錯）——鎖不鎖由 daemon 依歸證決定，客戶端不擅自重試。
 * **`EgressAdminClient(socket_path)`（管理面 0600）**：`breaker_reset(bucket, reason)`∕`policy_get()`∕`health()`∕`shutdown()`。治理資料（政策全文、人工解封）只從這條線走。
@@ -380,7 +454,9 @@ c.state(bucket=None); c.health(); c.infer_bucket(url); c.close()
 python -m egressd --socket /run/user/1000/egressd.sock \
     --policy policy/buckets.yaml [--audit ~/.hermes/logs/egressd_audit.jsonl] \
     [--admin-socket PATH] [--state-dir DIR] [--lease-s 120] [--seed 0]
-#   非法政策檔 → exit 2；狀態層讀不懂或單寫鎖被佔 → exit 3（H0-02，§6.6）
+#   非法政策檔 → exit 2（l0.2：啟用全域閘卻 `--state-dir ""` 亦非法）；
+#   狀態層讀不懂或單寫鎖被佔 → exit 3（H0-02，§6.6）；
+#   優雅關機排空逾時 → exit 4（l0.2，§6.7.6；systemd SuccessExitStatus 維持 "2 3"，4 觸發告警）
 #   --audit 省略時預設 <socket>.audit.jsonl；--state-dir 預設 <socket>.state.d，
 #   傳空字串＝停用持久化（NullStore，行為同 v0.2）
 
@@ -429,6 +505,7 @@ python -m venv .venv && .venv/bin/pip install pyyaml requests pytest
 | 治理：計數器 | `test_state_counters_track_activity` | — |
 | 狀態：崩潰重放（H0-02） | `test_kill9_preserves_daily_breaker_and_permits`（SIGKILL 後 daily/熔斷/在途證俱在、新請求仍被擋）, `test_clean_restart_zero_replay_daily_continuous`（優雅關機＝快照＋截日誌→零重放）, `test_snapshot_compaction_equivalence`（壓實前後逐欄位等價） | `test_second_instance_refused_exit3`（單寫鎖→exit 3）, `test_corrupt_journal_mid_exit3`（中損→exit 3＋state_corrupt）, `test_partial_tail_line_dropped`（末行截斷→丟棄續啟） |
 | 併發連線容量（backlog） | `test_concurrent_connect_backlog`（24 個 client 同時 connect 全過；缺陷由外部合規包實測打出，預設 5 即 EAGAIN） | — |
+| 全域閘（l0.2，H1-05） | **實作進行中**：G01–G12 ＋模型式偽隨機（≥2 固定種子×≥2000 動作）＋確定性故障注入，案名隨實作落地登記於 `docs/IMPLEMENT-h1-05.md`；外部 partial kit 14 案屬**部分**參考、非 H1 結案證據 | 同左 |
 | 政策：熱重載 | `test_policy_hot_reload` | `test_policy_reload_bad_file_keeps_old` |
 | 政策：啟動閘門 | — | `test_startup_rejects_bad_policy`(exit 2), `test_startup_rejects_unknown_domain_target`, **H1-01 系列**（`test_policy_validation.py`：daily null 准、jitter≥1 拒、base>max 生效合併拒、小數整數欄位拒） |
 | CLI | `test_cli_version_flag` | `test_cli_requires_socket_and_policy`（exit 2）, `--lease-s`∕`--seed` 經治理測試涵蓋 |
