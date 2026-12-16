@@ -3,3 +3,9 @@ __pycache__/
 *.pyc
 .pytest_cache/
 *.audit.jsonl
+# 除錯輔助腳本與執行產物不入庫（可重現：見 conformance/CONFORMANCE.md）
+conformance/h1-test-results/
+conformance/read_report.py
+conformance/parse_logs.py
+conformance/peek.py
+conformance/rerun_stages.py
