@@ -236,30 +236,41 @@ class StateStore:
     # ---------------- 快照 ----------------
     def _serialize(self, gov):
         mono, wall = time.monotonic(), time.time()
-        buckets = {}
-        for name, b in gov.state.items():
-            buckets[name] = {
-                "tokens": b.tokens,
-                "refill_w": wall - (mono - b.last_refill),
-                "date": b.date, "daily_used": b.daily_used,
-                "level": b.level,
-                "until_w": None if b.open_until is None
-                          else wall - (mono - b.open_until),
-                "opened_at_w": b.opened_at_wall,
-                "probe_out": b.probe_outstanding, "active_probe": b.active_probe_id,
-                "give_up": b.give_up, "violations": b.violations,
-                "counters": dict(b.counters),
-                "throttles_w": [wall - (mono - t) for t in b.throttles],
-                "permits": {pid: {"probe": p.get("probe"),
-                                  "exp_w": p["expires_at"],
-                                  "trace_id": p.get("trace_id"),
-                                  "op": p.get("op")}
-                            for pid, p in b.permits.items()},
-                "closed": [dict(r) for r in b.closed],
-            }
+        buckets = {name: self._bucket_snap(b, mono, wall)
+                   for name, b in gov.state.items()}
+        # 第 5 步 B（§9）：退役世代帳簿入快照（cfg 一併帶回，deny 需 protected）
+        retired = []
+        for (name, gen), b in gov.retired.items():
+            retired.append(dict(self._bucket_snap(b, mono, wall),
+                                name=name, retired_at_w=b.retired_at_wall,
+                                cfg=b.cfg))
         return {"state_version": STATE_VERSION, "ts_w": round(wall, 3),
                 "seq_applied": self.seq, "buckets": buckets,
+                "retired": retired,
                 "gate": self._serialize_gate(gov, mono, wall)}
+
+    @staticmethod
+    def _bucket_snap(b, mono: float, wall: float):
+        return {
+            "generation": b.generation,
+            "tokens": b.tokens,
+            "refill_w": wall - (mono - b.last_refill),
+            "date": b.date, "daily_used": b.daily_used,
+            "level": b.level,
+            "until_w": None if b.open_until is None
+                      else wall - (mono - b.open_until),
+            "opened_at_w": b.opened_at_wall,
+            "probe_out": b.probe_outstanding, "active_probe": b.active_probe_id,
+            "give_up": b.give_up, "violations": b.violations,
+            "counters": dict(b.counters),
+            "throttles_w": [wall - (mono - t) for t in b.throttles],
+            "permits": {pid: {"probe": p.get("probe"),
+                              "exp_w": p["expires_at"],
+                              "trace_id": p.get("trace_id"),
+                              "op": p.get("op")}
+                        for pid, p in b.permits.items()},
+            "closed": [dict(r) for r in b.closed],
+        }
 
     def _serialize_gate(self, gov, mono: float, wall: float):
         g = gov.gate
@@ -435,37 +446,56 @@ class StateStore:
             g.tokens = None if tk is None else unfx(tk)
             rw = gblk.get("refill_w")
             g.last_refill = _w2m(mono, wall, rw) or mono
-        # 注意：快照桶索引屬「當前世代」（世代退役＝第 5 步）；l0.1 無 gate 塊＝停用態。
+        # 快照桶索引：現行世代＋退役世代帳簿（§9）；l0.1 無 gate 塊＝停用態。
         for name, s in snap["buckets"].items():
-            b = gov.state.get(name)          # 政策已刪的桶：忽略
+            b = gov.state.get(name)          # 政策已刪且舊快照無帳簿：忽略（舊口徑）
             if b is None:
                 continue
-            b.tokens = float(s["tokens"])
-            b.last_refill = _w2m(mono, wall, s["refill_w"])
-            b.date = s["date"]
-            b.daily_used = int(s["daily_used"])
-            b.level = int(s["level"])
-            b.open_until = _w2m(mono, wall, s["until_w"])
-            b.opened_at_wall = s.get("opened_at_w")
-            b.probe_outstanding = bool(s["probe_out"])
-            b.active_probe_id = s["active_probe"]
-            b.give_up = bool(s["give_up"])
-            b.violations = int(s["violations"])
-            b.counters.update(s["counters"])
-            b.throttles = deque(
-                (t for t in (_w2m(mono, wall, x) for x in s["throttles_w"]) if t is not None),
-                maxlen=1024)
-            b.permits = {}
-            lease = b.lease_s(gov.default_lease())
-            for pid, p in s["permits"].items():
-                b.permits[pid] = {
-                    "permit_id": pid, "bucket": name, "op": p.get("op", "?"),
-                    "trace_id": p.get("trace_id"), "issued_at": wall,
-                    "expires_at": float(p["exp_w"]),
-                    "lease_s": lease, "probe": p.get("probe"),
-                    "_deadline": mono + max(0.0, float(p["exp_w"]) - wall)}
-            b.active = len(b.permits)
-            b.closed = deque((dict(r) for r in s["closed"]), maxlen=2000)
+            self._fill_bucket(gov, b, s, mono, wall)
+        for s in snap.get("retired", []):    # 第 5 步 B：退役世代還原
+            from .core import BucketState    # 延後匯入：避免 core↔statestore 循環
+            name = s["name"]
+            gen = int(s["generation"])
+            b = BucketState(name, s.get("cfg", {}), generation=gen)
+            b.retired = True
+            b.retired_at_wall = s.get("retired_at_w")
+            gov.retired[(name, gen)] = b
+            self._fill_bucket(gov, b, s, mono, wall)
+
+    def _fill_bucket(self, gov, b, s, mono: float, wall: float):
+        """快照塊→桶狀態（現行∕退役共用），並重建 permit→世代索引。"""
+        gen = int(s.get("generation", 1))
+        b.generation = gen
+        gov._gen_used[b.name] = max(gov._gen_used.get(b.name, 0), gen)
+        b.tokens = float(s["tokens"])
+        b.last_refill = _w2m(mono, wall, s["refill_w"])
+        b.date = s["date"]
+        b.daily_used = int(s["daily_used"])
+        b.level = int(s["level"])
+        b.open_until = _w2m(mono, wall, s["until_w"])
+        b.opened_at_wall = s.get("opened_at_w")
+        b.probe_outstanding = bool(s["probe_out"])
+        b.active_probe_id = s["active_probe"]
+        b.give_up = bool(s["give_up"])
+        b.violations = int(s["violations"])
+        b.counters.update(s["counters"])
+        b.throttles = deque(
+            (t for t in (_w2m(mono, wall, x) for x in s["throttles_w"]) if t is not None),
+            maxlen=1024)
+        b.permits = {}
+        lease = b.lease_s(gov.default_lease())
+        for pid, p in s["permits"].items():
+            b.permits[pid] = {
+                "permit_id": pid, "bucket": b.name, "op": p.get("op", "?"),
+                "trace_id": p.get("trace_id"), "issued_at": wall,
+                "expires_at": float(p["exp_w"]),
+                "lease_s": lease, "probe": p.get("probe"),
+                "_deadline": mono + max(0.0, float(p["exp_w"]) - wall)}
+            gov.permit_index[pid] = (b.name, b.generation)
+        b.active = len(b.permits)
+        b.closed = deque(dict(r) for r in s["closed"])   # 手動修剪（§9）
+        for r in b.closed:
+            gov.permit_index.setdefault(r["permit_id"], (b.name, b.generation))
 
     def _apply_event(self, gov, ev):
         mono, wall = time.monotonic(), time.time()
@@ -473,9 +503,12 @@ class StateStore:
         if t == EV_GEP:
             self._apply_gep(gov, ev, mono)
             return
-        b = gov.state.get(ev.get("b"))
+        b = gov._resolve_bucket(ev.get("b"))   # §9：現行∕退役世代皆可對應
         if b is None:
-            return
+            if t == EV_ACQ:   # 政策已刪名的發證：合成退役世代接帳
+                b = gov._adopt_unknown_bucket(ev.get("b"))
+            if b is None:
+                return
         if t == EV_ACQ:
             pid = ev["id"]
             b.permits[pid] = {
@@ -485,6 +518,7 @@ class StateStore:
                 "lease_s": b.lease_s(gov.default_lease()),
                 "probe": ev.get("p"),
                 "_deadline": mono + max(0.0, float(ev["exp"]) - wall)}
+            gov.permit_index[pid] = (b.name, b.generation)   # §9 索引重建
             b.active += 1
             b.daily_used += 1
             b.counters["acquired"] += 1
@@ -543,10 +577,10 @@ class StateStore:
                 b.permits.pop(ev["id"])
                 b.active -= 1
                 b.violations += 1
-                b.closed.appendleft({"permit_id": ev["id"], "bucket": b.name,
-                                     "probe": bool(ev.get("pr")),
-                                     "settled": False, "reaped": True,
-                                     "trace_id": None})
+                gov._closed_append(b, {"permit_id": ev["id"], "bucket": b.name,
+                                       "probe": bool(ev.get("pr")),
+                                       "settled": False, "reaped": True,
+                                       "trace_id": None})   # §9 統一進帳
                 if ev.get("pr"):                # 探測證被收：清在途旗（與 live 一致）
                     b.probe_outstanding = False
                     b.active_probe_id = None

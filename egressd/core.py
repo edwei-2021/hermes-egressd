@@ -39,13 +39,20 @@ class RpcError(Exception):
 
 
 class BucketState:
-    def __init__(self, name: str, cfg: dict):
+    def __init__(self, name: str, cfg: dict, generation: int = 1):
         self.name = name
         self.cfg = cfg
-        self.tokens = float(cfg["burst"])
+        # ---- 第 5 步 B（提案 §9）：(name, generation) 帳簿身份 ----
+        self.generation = generation
+        self.retired = False
+        self.retired_at_wall: float | None = None
+        self.tokens = float(cfg.get("burst", 0))
         self.last_refill = time.monotonic()
         self.permits: dict[str, dict] = {}          # 生效中的證
-        self.closed: deque = deque(maxlen=2000)      # 已結案 permit_id → 記錄（供 late 判定）
+        # 已結案 permit_id → 記錄（供 late 判定）；保留 24h∕2000 筆由
+        # Governor._prune_closed_and_generations 統一控管（手動修剪才能
+        # 同步清 permit 索引，maxlen 靜默擠出會洩漏索引）
+        self.closed: deque = deque()
         self.active = 0                              # 佔用中的併發槽
         self.date = _today()
         self.daily_used = 0
@@ -66,6 +73,12 @@ class BucketState:
 
 def _today() -> str:
     return time.strftime("%Y-%m-%d")
+
+
+# 第 5 步 B（提案 §9）：退役世代帳簿界限
+MAX_GENERATIONS_PER_NAME = 1024      # 同名世代上限，超過＝驗證失敗
+CLOSED_CAP = 2000                    # 每世代 closed 筆數上限
+CLOSED_RETENTION_S = 24 * 3600       # 到期∕結案後 closed 保留 24h
 
 
 def _seconds_to_midnight() -> float:
@@ -121,6 +134,10 @@ class Governor:
         self._mtime = 0
         self.policy, self.policy_hash = self._load(strict=True)
         self.state: dict[str, BucketState] = {}
+        # ---- 第 5 步 B（提案 §9）：退役世代帳簿＋permit→世代索引 ----
+        self.retired: dict[tuple[str, int], BucketState] = {}
+        self.permit_index: dict[str, tuple[str, int]] = {}
+        self._gen_used: dict[str, int] = {}
         self._build_states()
         # H1-05：全域出口閘（l0.2）。RESTORED/啟用在 store.load 內的開機矩陣決定
         self.gate = GateState(now=self._now)   # 與調度同基準（可注入假時鐘）
@@ -155,14 +172,101 @@ class Governor:
         return pol, sha
 
     def _build_states(self):
+        """政策→記憶體桶集。移除即退役（世代帳簿），同名重加＝新世代。
+
+        世代上限（MAX_GENERATIONS_PER_NAME）在動任何狀態前先驗：重載超限
+        ＝驗證失敗、現行政策不變（提案 §9）。
+        """
+        for name in self.policy["buckets"]:
+            if (name not in self.state
+                    and self._gen_used.get(name, 0) + 1 > MAX_GENERATIONS_PER_NAME):
+                raise StateError(
+                    "validation",
+                    f"桶 {name}：世代數將超過 {MAX_GENERATIONS_PER_NAME} 上限")
+        for name in list(self.state):
+            if name not in self.policy["buckets"]:
+                self._retire_bucket(name)
         for name, cfg in self.policy["buckets"].items():
             if name not in self.state:
-                st = BucketState(name, cfg)
+                gen = self._gen_used.get(name, 0) + 1
+                self._gen_used[name] = gen
+                st = BucketState(name, cfg, generation=gen)
                 st.last_refill = self._now()   # 補水基準與治理器同鐘（l0.2）
                 self.state[name] = st
             else:
                 self.state[name].cfg = cfg
         self.policy_sha256 = canonical_sha256(self.policy)
+
+    def _retire_bucket(self, name: str):
+        """桶從政策消失：轉入退役帳簿、遣散其等待者（bucket_removed）。"""
+        b = self.state.pop(name)
+        b.retired = True
+        b.retired_at_wall = time.time()
+        self.retired[(name, b.generation)] = b
+        for w in list(self.wait_q.get(name, ())):
+            self._remove_waiter(w, "DENIED")
+            w.result = self._deny_result(
+                b, "bucket_removed", None,
+                max(0.0, self._now() - w.arrived))
+            self.audit.emit("gate_waiter_cancelled", bucket=name,
+                            seq=w.seq, reason="bucket_removed")
+        self.audit.emit("gate_bucket_retired", bucket=name,
+                        generation=b.generation)
+        self._notify()
+
+    def _resolve_bucket(self, name):
+        """名字→桶：現行世代優先，否則該名最新退役世代（late 結案∕重放）。"""
+        b = self.state.get(name)
+        if b is not None:
+            return b
+        best = None
+        for (n, gen), bb in self.retired.items():
+            if n == name and (best is None or gen > best):
+                best = gen
+                b = bb
+        return b if best is not None else None
+
+    def _adopt_unknown_bucket(self, name):
+        """§9：重放遇到政策已刪名的 EV_ACQ → 合成退役世代接帳，
+        permit 不孤兒（late complete 仍可結案）。"""
+        if not isinstance(name, str):
+            return None
+        gen = self._gen_used.get(name, 0) + 1
+        self._gen_used[name] = gen
+        b = BucketState(name, {}, generation=gen)
+        b.retired = True
+        b.retired_at_wall = time.time()
+        b.last_refill = self._now()
+        self.retired[(name, gen)] = b
+        return b
+
+    def _closed_append(self, b: BucketState, rec: dict):
+        """closed 進帳（附結案時刻、上限 CLOSED_CAP，擠出同步清索引）。"""
+        rec.setdefault("closed_at", time.time())
+        b.closed.appendleft(rec)
+        while len(b.closed) > CLOSED_CAP:
+            ev = b.closed.pop()
+            if self.permit_index.get(ev["permit_id"]) == (b.name, b.generation):
+                self.permit_index.pop(ev["permit_id"], None)
+
+    def _prune_closed_and_generations(self):
+        """保留政策（§9）：closed 留 24h；空退役世代（無證∕無 closed）過
+        保留期即整個移除 → 其後 permit 一律 unknown_permit。"""
+        now_wall = time.time()
+        for b in list(self.state.values()) + list(self.retired.values()):
+            while (b.closed and b.closed[-1].get("closed_at", 0)
+                   < now_wall - CLOSED_RETENTION_S):
+                ev = b.closed.pop()
+                if self.permit_index.get(ev["permit_id"]) == (b.name, b.generation):
+                    self.permit_index.pop(ev["permit_id"], None)
+        for key in list(self.retired):
+            b = self.retired[key]
+            if (not b.permits and not b.closed
+                    and b.retired_at_wall is not None
+                    and now_wall - b.retired_at_wall > CLOSED_RETENTION_S):
+                self.retired.pop(key)
+                self.audit.emit("gate_bucket_forgotten",
+                                bucket=key[0], generation=key[1])
 
     def _install_effective_policy(self, pol: dict):
         """GEP 重放/reload 一律完整套用記錄的 effective 政策（提案 §8：
@@ -187,8 +291,15 @@ class Governor:
             if pol is None:
                 self._mtime = m  # 壞檔也記 mtime，避免每次操作重試刷日誌
                 return
+            old_pol, old_sha = self.policy, self.policy_hash
             self.policy, self.policy_hash, self._mtime = pol, sha, m
-            self._build_states()
+            try:
+                self._build_states()
+            except StateError as e:
+                # 世代超限等驗證失敗：現行政策不動（提案 §9）
+                self.policy, self.policy_hash = old_pol, old_sha
+                self.audit.emit("policy_reload_failed", detail=str(e))
+                return
             self.audit.emit("policy_reload", policy_hash=sha)
 
     # ---------- 週期回收 ----------
@@ -196,21 +307,22 @@ class Governor:
         while not self._reaper_stop.wait(1.0):
             with self._lock:
                 self._reap_all()
+                self._prune_closed_and_generations()   # §9 保留政策
                 self.store.compact_check(self)   # H0-02：壓實閘門（設計稿閾值）
                 self._notify()                   # 租約回收＝資格變更
 
     def _reap_all(self):
         now = self._now()          # l0.2：租約期限與調度同基準（可注入假時鐘）
-        for b in self.state.values():
+        for b in list(self.state.values()) + list(self.retired.values()):
             expired = [pid for pid, p in b.permits.items() if p["_deadline"] <= now]
             for pid in expired:
                 p = b.permits.pop(pid)
                 b.active -= 1
                 b.violations += 1
-                b.closed.appendleft({"permit_id": pid, "bucket": b.name,
-                                     "probe": p["probe"], "reaped": True,
-                                     "settled": False,
-                                     "trace_id": p.get("trace_id")})
+                self._closed_append(b, {"permit_id": pid, "bucket": b.name,
+                                        "probe": p["probe"], "reaped": True,
+                                        "settled": False,
+                                        "trace_id": p.get("trace_id")})
                 if p["probe"]:
                     b.probe_outstanding = False
                     b.active_probe_id = None
@@ -688,6 +800,7 @@ class Governor:
                   "lease_s": lease, "probe": probe,
                   "_deadline": self._now() + lease}
         b.permits[pid] = permit
+        self.permit_index[pid] = (b.name, b.generation)   # §9 permit→世代
         b.active += 1
         b.daily_used += 1
         b.counters["acquired"] += 1
@@ -743,23 +856,40 @@ class Governor:
         with self._lock:
             self._reap_all()
             b = None
-            for bb in self.state.values():
+            rec = None
+            from_permits = False
+            key = self.permit_index.get(permit_id)
+            cands = []
+            if key is not None:                       # 索引優先（§9）
+                bb = self.retired.get(key)
+                if bb is None and self.state.get(key[0]) is not None \
+                        and self.state[key[0]].generation == key[1]:
+                    bb = self.state[key[0]]
+                if bb is not None:
+                    cands.append(bb)
+            for bb in cands + list(self.state.values()) + list(self.retired.values()):
                 if permit_id in bb.permits:
                     b, from_permits = bb, True
                     break
-                rec = next((r for r in bb.closed if r["permit_id"] == permit_id), None)
-                if rec:
-                    b, from_permits = bb, False
+                r = next((r for r in bb.closed if r["permit_id"] == permit_id), None)
+                if r:
+                    b, from_permits, rec = bb, False, r
                     break
-            else:
+            if b is None:
                 raise RpcError("DATA_MISMATCH", "unknown_permit",
                                f"permit {permit_id!r} 不存在")
+            if b.retired:
+                return self._complete_retired(b, permit_id, from_permits,
+                                              rec, hs, error)
             if from_permits:
                 rec = b.permits.pop(permit_id)
                 b.active -= 1
                 late = False
             else:
                 late = True
+                if rec is None:   # 防衛：查詢不變式保證非 permits 來源必有 closed
+                    raise RpcError("DATA_MISMATCH", "unknown_permit",
+                                   f"permit {permit_id!r} 不存在")
                 if rec.get("settled"):   # 重複歸證：不再重複計入熔斷/槽位
                     self.audit.emit("complete", bucket=b.name, permit_id=permit_id,
                                     duplicate=True)
@@ -767,7 +897,7 @@ class Governor:
                     return {"ok": True, "late": True, "duplicate": True}
             rec = dict(rec, settled=True)
             probe = rec.get("probe", False)
-            b.closed.appendleft(rec)
+            self._closed_append(b, rec)
             b.counters["completed"] += 1
             if probe and permit_id != b.active_probe_id:
                 # 過期世代的探測結果：只留稽核，絕不动当前熔斷（H0-01）
@@ -802,6 +932,36 @@ class Governor:
             self.store.append(EV_CMP, b=b.name, id=permit_id, h=hs, e=error)
             self._notify()          # 槽位/熔斷變更：喚醒調度
             return {"ok": True, "late": late}
+
+    def _complete_retired(self, b: BucketState, permit_id: str,
+                          from_permits: bool, rec, hs, error) -> dict:
+        """退役世代結案（§9）：late complete 只對其世代結帳，無熔斷語意。"""
+        if from_permits:
+            rec = dict(b.permits.pop(permit_id), settled=True)
+            b.active -= 1
+            late = False
+        else:
+            late = True
+            if rec.get("settled"):
+                self.audit.emit("complete", bucket=b.name, permit_id=permit_id,
+                                duplicate=True, generation=b.generation)
+                self.store.append(EV_CMP, b=b.name, id=permit_id, dup=1)
+                return {"ok": True, "late": True, "duplicate": True}
+            rec = dict(rec, settled=True)
+        self._closed_append(b, rec)
+        b.counters["completed"] += 1
+        if error is not None:
+            b.counters["errors"] += 1
+        elif hs == 429:
+            b.counters["throttle"] += 1
+        elif hs is not None and hs >= 500:
+            b.counters["errors"] += 1
+        self.audit.emit("complete", bucket=b.name, permit_id=permit_id,
+                        http_status=hs, error=error, late=late or None,
+                        generation=b.generation, retired=True,
+                        trace_id=rec.get("trace_id"))
+        self.store.append(EV_CMP, b=b.name, id=permit_id, h=hs, e=error)
+        return {"ok": True, "late": late, "retired": True}
 
     def _on_throttle(self, b: BucketState, probe: bool):
         now = self._now()
