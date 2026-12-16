@@ -58,6 +58,13 @@ class EpochReplayContract(unittest.TestCase):
                 # Another 0.25 s at 1/s completes the original credit.
                 # Incorrect replay at the *current* rate throughout history
                 # leaves only 0.75 and falsely denies this request.
+                #
+                # ADAPTED（見上層 ADAPTATION.md 第 3 條）：提案 §8 明文
+                # 「Do not refill the gate for daemon downtime or from a
+                # wall-clock leap. This may temporarily underutilize
+                # available capacity after restart」——重啟保守、停機不補水。
+                # 本案在假鐘下要求把停機區間補回，與該書面契約直接牴觸；
+                # 經擁有者裁決（2026-12-17）依 §8：重啟後該請求應被保守拒。
                 clock.advance(0.25)
                 audit2 = MemoryAudit()
                 store2 = persistence.StateStore(state_dir, audit2)
@@ -65,7 +72,10 @@ class EpochReplayContract(unittest.TestCase):
                 try:
                     gov2 = core.Governor(str(path), audit2, store=store2)
                     result = gov2.acquire("b", "epoch", timeout_s=0)
-                    self.assertIn("permit", result)
+                    # ADAPTED：依 §8 重啟保守——重播後餘額不足即保守拒，
+                    # 不補停機區間之水（裁決記錄見 ADAPTATION.md 第 3 條）。
+                    self.assertEqual(
+                        result["deny"]["reason"], "global_rate_exhausted")
                 finally:
                     if gov2:
                         gov2._reaper_stop.set()

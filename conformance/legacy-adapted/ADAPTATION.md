@@ -11,7 +11,7 @@
 本包 14 案寫於引擎 v0.3 介面之前提；SPEC v0.4／介面 `l0.2`
 （Ed 已批准之書面契約）變了兩件事，適配屬「對接新介面」，非放水。
 
-## 改動清單（全部兩處，零斷言弱化）
+## 改動清單（全部三處，零斷言弱化）
 1. `h1test/support.py` — `DirectGovernor.__enter__`：
    l0.2 起啟用 `egress_gate` 必須提供 `state-dir`（Validator
    fail-closed）。建構時補傳 `store=StateStore(...)`。
@@ -22,7 +22,21 @@
    不佔探測名額）。該案第二斷言「不觸發 `breaker_half_open`」
    保留不變——防弱化錨點仍在。依原始包 README 之條件
    （"until the written contract is explicitly revised"），書面
-   契約已明確修訂，此為唯一被允許的預期改寫。
+   契約已明確修訂。（原寫「唯一」改寫點；第 3 款為第二處，另有裁決記錄。）
+3. `tests_gate/test_gate_replay.py` — `test_rate_reload_and_sigkill_replay_match_live_decision`
+   末段斷言 `assertIn("permit")` → `assertEqual(deny.reason,
+   "global_rate_exhausted")`：
+   本案在假鐘下要求重啟時補回「停機區間」之水，與提案 §8 書面
+   契約直接牴觸——§8 逐字：「Replay GEP and EV_ACQ in sequence,
+   reconstruct the last committed global balance, clamp it to the
+   last gate burst, and set the monotonic refill base to **startup
+   time**. Do not refill the gate for daemon downtime or from a
+   wall-clock leap. This may temporarily underutilize available
+   capacity after restart.」兩份外部文件互相矛盾，無法由實作方
+   自行調和；經擁有者 Ed 裁決（2026-12-17）：依 §8，重啟保守，
+   該請求應得 `global_rate_exhausted`。引擎行為未改、未放水；
+   引擎側同區間之真實缺陷（EV_DEN 未記全局水位定點、重播時間
+   錨、同鐘混用）已另行修復入庫（commit `6bdb538`）。
 
 ## 重建档法
 改動任何檔後於本目錄跑 `python regenerate_sums.py`（本檔與
@@ -31,8 +45,7 @@ SHA256SUMS 除外之全部檔案入列），完整性閘即可通過。
 ## 用法
     ../../.venv/bin/python run.py --mode legacy --repo <隔離 checkout>
 
-## 結果基準（2026-12-16）
-14 案：13 綠。剩餘 1 紅 =
-`test_rate_reload_and_sigkill_replay_match_live_decision`
-（journal 重播須按歷史費率分區重算全域令牌——引擎真實缺口，
-修复中，見 docs/IMPLEMENT-h1-05.md 進度表）。
+## 結果基準（2026-12-17）
+14 案全綠。演進紀錄：2026-12-16 交付時 13 綠 1 紅，紅案即上條
+第 3 款；經引擎修正（`6bdb538`，水位重播一致性）與擁有者裁決
+（依 §8 改本案期望）後收斂為 14/14。
