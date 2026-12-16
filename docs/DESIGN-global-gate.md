@@ -1,21 +1,20 @@
-# H1-05 出口全局總閘＋DRR 公平仲裁 — 審核規格書 v3
+# H1-05 出口全局總閘＋DRR 公平仲裁 — 審核規格書 v4
 
-狀態：**審核稿 v3，待外部複審通過後才實作**。實作未動，本檔僅為規格。
-- v1＝純硬上限設計稿（commit `6343b36`）；v2＝加權輪轉版（commit `be94c23`）；
-- v3＝依外部審查（原檔已入庫：`docs/reviews/2026-12-16-h1-05-v2-external-review.md`）全盤修訂：P0 G01–G06 全修；P1 中 G07/G08/G09/G12/G13/G14/G15/G16 隨本輪；**G10 整塊移出本規格**；G11 改為政策硬性要求。
+狀態：**審核稿 v4，待外部複審通過後才實作**。實作未動，本檔僅為規格。
+- 版本譜系：v1 純硬上限（`6343b36`）→ v2 加權輪轉（`be94c23`）→ v3 首版 DRR（`ceeb25c`）→ **v4＝依 v3 外部審查（原檔入庫：`docs/reviews/2026-12-16-h1-05-v3-external-review.md`）全盤修訂**：release blocker V3-01～08 全修；V3-09～15 契約／測試修正全收。
+- 前輪審查（v2→v3）：`docs/reviews/2026-12-16-h1-05-v2-external-review.md`。
 
-**審查條目 → 本檔落點**（供覆審者逐條對帳）：
+**V3 條目 → 本檔落點**：
 
 | 條目 | 落點 | | 條目 | 落點 |
 |---|---|---|---|---|
-| G01 調度演算法 | §6.3 DRR | | G09 等待容量 | §8 |
-| G02 新請求不得插隊 | §3② ∕ §5.1 | | G10 延遲百分位 | §2 移出 |
-| G03 等待者狀態機 | §6.2 | | G11 burst∕起手值 | §4 ∕ §11 |
-| G04 喚醒計時 | §3 喚醒執行緒 | | G12 桶名∕權重驗證 | §4 |
-| G05 epoch 重放 | §7 | | G13 熱重載交易 | §9 |
-| G06 事件名∕client | §5.2 ∕ §5.4 | | G14 回滾程序 | §12 |
-| G07 全域觀測 | §5.3 `gate_state()` | | G15 進位∕優先序 | §5.1 |
-| G08 斷線除名限縮 | §15.2 | | G16 測試計數∕CI | §10 ∕ §14 |
+| V3-01 active visit 持久化 | §6.3 | | V3-09 分階段定 reason | §5.1 |
+| V3-02 pass 有界∕停損 | §6.3 ∕ §6.5 | | V3-10 gate_state 停用態 | §5.3 |
+| V3-03 全等待者 deadline 堆 | §6.1 ∕ §6.6 | | V3-11 GEP 先於桶查找 | §7 |
+| V3-04 Condition 喚醒協定 | §3 ∕ §6.6 | | V3-12 撤回數值上界 | §6.4 |
+| V3-05 連線層獨立限額 | §8 | | V3-13 驗證器細則 | §4 |
+| V3-06 桶退役語意 | §9 | | V3-14 合規包發布方式 | §10 |
+| V3-07 取消回包契約∕關機排空 | §5.1 ∕ §8.3 | | V3-15 A08∕FN-14 斷言重寫 | §14 |
 
 ## 0. 基線與定位（審核者先讀這裡）
 
@@ -23,270 +22,294 @@
 |------|----|
 | Repo（public） | `https://github.com/edwei-2021/hermes-egressd` |
 | 本機工作目錄 | `/home/kevin/Rebuild202612/hermes-egressd` |
-| 代碼基線 | main HEAD `be94c23`（自 v2 起代碼零變動；本檔與審查原檔為純文件 commit） |
+| 代碼基線 | 代碼自 `be94c23` 起零變動（v3/v4 為純文件 commit）；本檔随 v4 commit |
 | 介面正典 | `docs/SPEC.md` v0.3（介面版本 `l0.1`）；本規格生效後升 v0.4∕`l0.2` |
-| 現行測試基準 | repo 92 案全綠；合規包 `hermes-l0-conformance` 12 案全綠（**目前不在 CI**，§10 收編） |
-| 本規格動到的檔案 | `egressd/policy.py`、`egressd/core.py`、`egressd/statestore.py`、`egressd/server.py`（新方法註冊）、**`egressd_client.py`（G06：`_DENY_MAP` 映射）**、`docs/SPEC.md`、新測試 `tests/test_global_gate.py` |
+| 現行測試基準 | repo 92 案全綠（CI collected 為準）；外部合規包 12 案（本機 zip——§10 改版為 vendored＋校驗） |
+| 本規格動到的檔案 | `egressd/policy.py`、`egressd/core.py`、`egressd/statestore.py`、`egressd/server.py`（新方法＋連線層限額＋關機排空）、`egressd_client.py`（`_DENY_MAP` 新增映射）、`docs/SPEC.md`、新測試 `tests/test_global_gate.py`、vendored `conformance/` |
 | 合規紅線 | 測試流量只打 `127.0.0.1` fixture；零密鑰零個資入 repo；L0 不碰外部網站 |
-| 誠實上限 | 本地測試**無法證明**生產流量必經 `acquire`；部署計畫須盤點所有必須改接 `acquire` 的 client（§13） |
+| 誠實上限 | 本地測試**無法證明**生產流量必經 `acquire`；部署計畫須盤點必須改接 `acquire` 的 client（§13） |
 
-## 1. 病根（同 v2）
+## 1. 病根（同 v2∕v3）
 
-桶間零閘門：N 桶同全速→出口總量無人管；飽和競爭無仲裁→插隊無上限、小需求者可被餓死（演算法性質）。本規格補：**全局速率閘**＋**整數量子差額輪轉（DRR）仲裁**。
+桶間零閘門：N 桶同全速→出口總量無人管；飽和競爭無仲裁→插隊無上限、小需求者可被餓死。本規格補：**全局速率閘**＋**跨喚醒持久化的整數量子 DRR**。
 
 ## 2. 目標／非目標
 
 **目標**
 - 出口總速率上限（全桶共用令牌池），政策明確開啟、預設停用；停用態對現存測試零干擾。
-- 飽和且本地合格（eligible）的桶，長期發證份額收斂到權重比例；連續在隊且合格的桶在**有限次他人發證內**必獲證（§6.4 條件式措辭）。
-- 崩潰重放跨政策 epoch 不誤讀歷史（§7）；一切拒單不扣任何令牌。
-- 等待容量有上限、有回包、可觀測。
+- 飽和且本地合格的桶，長期發證份額收斂權重比例（§6.4 條件式措辭；本輪**不**宣稱數值上界，V3-12）。
+- 崩潰重放跨政策 epoch 不誤讀歷史；**任何 externally visible 的發證∕取消，其 epoch 必先已落帳**（V3-08）。
+- 調度步有界終止（鎖內零無限迴圈）；等待容量、連線層資源各自有獨立上限與確定回包。
 
-**非目標（明確移出）**
-- 全域熔斷、位元組級／per-IP 整形（同 v2）。
-- **延遲百分位聚合與 `slow_site` 告警（G10：v2 以 EWMA 冒稱百分位屬錯誤宣稱）→ 整塊移出**，另立里程碑並先完成其統計契約。
-- 429 Retry-After 凍桶（另案）。
+**非目標（移出）**：全域熔斷；位元組級∕per-IP 整形；延遲百分位∕`slow_site`（v3 已移出）；429 凍桶；GRANTED 後斷線投遞原子協議。
 
 ## 3. 架構
 
 ```
  acquire ─→ ① 鎖內：預檢 breaker/daily（現行，不動）
-        ② 鎖內：調度器 pass —— 令牌先交給排隊中的合格輪次
-           （G02：新請求只能用「現有輪次被考慮完」之後的餘量）
-        ③ 鎖內：直接發證路徑 —— 僅當無任何合格輪次主張下一證、
-           且本桶 FIFO 為空、且全局令牌足
-        ④ 受阻且 timeout_s>0 → 等待登記（本桶 FIFO 尾；容量閘見 §8）
- 調度器（DRR）：游標沿桶環走；拜訪某桶時加 quantum 一次，
-   連發至差額用盡∕桶不合格∕全局無水；令牌不足時游標停在該桶（保留輪次）
- 喚醒：專用調度喚醒執行緒（下）＋ complete∕租約回收∕熱重載∕關機顯式通知；
-   reaper 1s tick 僅為「遺失喚醒」之恢復網，不寫進承諾延遲。
+        ② 鎖內：schedule pass（§6.3）——令牌先交給排隊中的合格輪次
+        ③ 鎖內：直接發證 —— 僅當 pass 結束後：無合格輪次主張下一證、
+           本桶 FIFO 空、全局令牌足（否则 §5.1 分階段定 reason）
+        ④ 受阻且 timeout_s>0 → 等待登記（本桶 FIFO 尾；容量閘 §8.1）
+ 調度器：active_visit 跨喚醒持久化（V3-01）；每 pass 有界（V3-02）
+ 喚醒：**threading.Condition（綁 governor 鎖）**＋調度執行緒（V3-04）：
+   loop: with lock: schedule_pass(); next_wake = earliest_event_time();
+         cond.wait_until(next_wake)
+   生產者（complete∕reaper∕reload∕shutdown∕新等待者登記）在**同一把鎖內**
+   cond.notify_all()——wait 原子釋放鎖，無 clear/set 視窗可丟通知。
+   reaper 1s tick 僅為兜底恢復，不寫進任何承諾。
 ```
 
-**調度喚醒執行緒（G04，新增一根，語意明確）**：
-- 單一常駐執行緒，`threading.Event.wait(t)`；`t = 最近喚醒時刻 − now`（單調時鐘）。最近喚醒時刻＝min(全局下一次補到 1 令牌、各在隊桶本地下一次可用、隊頭等待者 deadline)。
-- 醒後於鎖內跑調度 pass 並重算下次喚醒時刻；`complete`∕reaper∕reload∕shutdown 觸發 `set()` 提前喚醒。
-- 承諾：令牌可用後「立即」調度（喚醒執行緒粒度）。reaper 只在 wake 時刻計算失靈時兜底，屬尾端恢復，不進承諾。
+- **喚醒延遲改列可測量目標**（不吹噓「立即」）：測試環境 FakeClock 驗證理論零延遲；真時鐘下「令牌可用→發證」排程延遲目標 **≤50 ms（p99）**，A04∕R04 量測；超出即_bug_。
+- earliest_event_time＝min(全局下一次補到 1 令牌、各在隊桶本地下一次可用、**全部等待者中最小 deadline**（V3-03）、槽釋放∕租約到期)。
+- **線程紀律**：調度器、等待表、父桶、deadline 堆全在 governor 鎖內；等待者線程＝既有 per-connection 執行緒；喚醒後不重新決策，只取走紀錄中已定案回包。
 
-**線程紀律**：調度器、等待表、父桶全在 governor 現有鎖內；等待者線程＝既有 per-connection 執行緒（不另開）；喚醒後**不重新決策**，只取走等待紀錄中已定案的回包（§6.2）。
-
-## 4. 政策介面（新增區塊，整段可省略＝停用）
+## 4. 政策介面
 
 ```yaml
 egress_gate:
-  rate_per_min: 480           # 必填（啟用時）；與桶同單位（每分鐘）
-  burst: 240                  # 必填（無預設值，G11）：生產值須由實測峰值推導
-  max_waiters_total: 256      # 選填預設 256（G09）
+  rate_per_min: 480           # 必填（啟用時）
+  burst: 240                  # 必填（無預設）
+  max_waiters_total: 256      # 選填預設 256（只約束 WAITING 紀錄，§8.1）
   max_waiters_per_bucket: 32  # 選填預設 32
+server:                       # 連線層獨立限額（V3-05；與 gate 啟用與否無關）
+  max_workers: 64             # 選填預設 64：handler 執行緒並發上限
+  line_read_timeout_s: 5      # 選填預設 5：首行讀取逾時
+  max_request_bytes: 65536    # 選填預設：單行請求上限
 buckets:
-  "591":                      # 桶名一律加引號（G12：裸 591 會被 YAML 解析成整數）
+  "591":                      # 桶名必須是字串（驗證器強制）
     rate_per_min: 60
-    gate_weight: 1            # 選填；整數 1–100；預設 1；gate 停用時同樣驗證（G12）
+    gate_weight: 1            # 選填；int 1–100；預設 1；gate 停用也驗證
 ```
 
-驗證表（違規→啟動 **exit 2**；`gate_weight` 無論 gate 啟用與否一律驗證，防「日後開啟才炸」）：
+驗證細則（違規→**exit 2**）（V3-13）：
 
 | 鍵 | 規則 |
 |----|------|
 | `egress_gate` | 缺席∕`null`＝停用；非映射→拒 |
-| `.rate_per_min` | 必填；數字（bool 拒）；0 < x ≤ 600000 |
-| `.burst` | **必填、無預設**；數字；1 ≤ x ≤ 1000000（理由見 §11 包絡數學） |
-| `.max_waiters_total`∕`.max_waiters_per_bucket` | 選填；整數 ≥1；per_bucket ≤ total |
-| `buckets.*.gate_weight` | 選填；**整數** 1–100；預設 1 |
+| `.rate_per_min`∕`.burst` | 必填；`int∕float` 但 **bool 一律拒**；`math.isfinite`；0 < rate ≤ 600000；1 ≤ burst ≤ 1000000 |
+| `.max_waiters_*` | **嚴格 int**（拒 bool、拒 float——含 `256.0`）；1 ≤ x ≤ 100000；per_bucket ≤ total |
+| `buckets.*.gate_weight` | **嚴格 int**（拒 `1.0`∕bool）；1–100；預設 1；gate 停用也驗證 |
+| 桶名∕domains 鍵 | **僅接受 str**——未加引號的裸 `591`（YAML 整數鍵）→ exit 2（G12 由文件勸導升級為驗證器強制） |
+| `server.*` | 數值規則同上（int；bool 拒）；`max_workers` 1–512 |
 | 區塊內未知鍵 | 拒 |
 
-**起手值（G11）**：`480/min` 標記 **experimental**，僅供實驗性開啟；正式啟用前須以實測秒級峰值與可容忍對外暴露量決定 `rate`∕`burst`。
+**起手值**：`480/min` 標 **experimental**；正式值待秒級實測（包絡數學 §11）。
 
 ## 5. RPC 介面定義
 
-### 5.1 `acquire`（參數不變；語意依 §3 ①–④）
+### 5.1 `acquire`：分階段定 reason（V3-09，取代「取最大」——熔斷拒單 `retry_after_s=null` 使取最大值無定義）
 
-| 情境 | 行為 |
-|------|------|
-| 預檢拒（breaker/daily） | 照現行立即 deny；不進全域檢核、不排隊 |
-| 有合格輪次主張下一證 **或** 本桶 FIFO 非空 **或** 全局令牌不足 | 新請求（含 `timeout_s=0`）**不得插隊**：`timeout_s=0`→立即 deny；`timeout_s>0`→排隊（容量滿→立即 `queue_full` 拒） |
-| 排隊中 | 依 §6.2 狀態機至多一個終態；回包由調度器在鎖內定案 |
-| 熔斷 fail-closed∕到頂 | `-1` 優先於一切（現行語意不動） |
-| 半開探測 | 照過全局閘（全局無水→`breaker_open` 0.5s 重診、不發證）；**探測獲準時計入全局令牌扣減** |
-| 容量滿 | `reason=queue_full`、`retry_after_s=0.5`（固定保守值）、RETRY_AFTER 類 |
+單一 reason 由**階段表**決定，第一个命中即回（不做跨階段延遲比較）：
 
-**reason 決定順序（G15，確定性）**：多阻因並存時取 `retry_after` 最大者；平手依固定優先序 `breaker > daily > global > queue_full > bucket_rate > no_slot`。`retry_after_s` 為**保守估計**：無條件進位到 3 位小數，非零等待必 ≥0.001（現行 `round` 可把亞毫秒歸零的缺陷，連同桶級路徑一併改 `math.ceil`）；`no_slot` 倒數為上界估計（`complete` 可使其提前解除）。
+| 階段 | 條件 | reason | retry_after_s | 類 |
+|---|---|---|---|---|
+| 1 熔斷 | fail-closed∕到頂 | `breaker_open` | `-1`；開啟中 `null` | BLOCKED∕-1 |
+| 1 預算 | daily 到頂 | `daily_budget` | 至隔夜估計 | BLOCKED |
+| 2 佇列容量 | 需排隊但 per_bucket∕total 已滿 | `queue_full` | 0.5（固定） | RETRY_AFTER |
+| 2 被搶序 | `timeout_s=0` 且合格輪次主張下一證（**即使全局仍有水**） | **`queued_ahead`（新）** | 0.5（保守） | RETRY_AFTER |
+| 3 全局無水 | 無排隊輪次、令牌 <1 | `global_rate_exhausted` | 進位估計至補滿 1 令牌 | RETRY_AFTER |
+| 3 桶級 | 桶令牌∕槽不足 | `rate_exhausted`∕`no_slot` | 現行算法＋進位 | RETRY_AFTER |
 
-**計量**：成功發證在鎖內**恰好一次**扣減——全局 1 令牌＋桶 1 令牌＋佔 1 槽；一切 deny（含 `queue_full`、探測被擋）**不扣任何令牌**；`complete`∕租約過期∕重複完成**不退**令牌。
+- `retry_after_s` 一律無條件進位到 3 位小數，非零必 ≥0.001（`round` 歸零缺陷連同桶級一併改 `math.ceil`；G15 保留）。
+- 探測過全局閘：獲準時扣全局 1；無水時 `breaker_open` 0.5s 重診、不發證。
+- 計量守恆（同 v3）：成功發證鎖內恰好一次扣減（全局 1＋桶 1＋槽 1）；一切 deny 不扣；complete∕租約∕重複完成不退。
 
-### 5.2 client 端（G06）
-`egressd_client.py::_DENY_MAP` 新增 `global_rate_exhausted → EgressRetryAfter`、`queue_full → EgressRetryAfter`。拒單仍是成功 RPC 的 `result.deny`，**不是** JSON-RPC error。SPEC §7 同步；介面版本 `l0.1 → l0.2`（加法式：舊 client 遇新 reason 落入既有 fallback `EgressBlocked`，不炸）。
+### 5.2 取消（CANCELLED）回包契約（V3-07：每種原因都有上線格式）
 
-### 5.3 全域觀測新方法 `gate_state()`（G07；資料面新方法）
+| 原因 | `result.deny.reason` | retry_after_s | 類 | client 映射 |
+|---|---|---|---|---|
+| 熱重載撤閘 | `gate_disabled` | 0.5 | RETRY_AFTER | `EgressRetryAfter` |
+| 熱重載撤桶 | `bucket_removed` | `null` | BLOCKED（重連後該桶本就不存在） | `EgressBlocked` |
+| 優雅關機 | `daemon_shutdown` | 0.5 | RETRY_AFTER（對重啟後 daemon 重試是安全的） | `EgressRetryAfter` |
 
+`_DENY_MAP` 新增：`global_rate_exhausted`∕`queued_ahead`∕`queue_full`∕`gate_disabled`∕`daemon_shutdown` → `EgressRetryAfter`；`bucket_removed` → `EgressBlocked`。舊 client 未列.reason 落既有 fallback `EgressBlocked`（加法式相容；介面版本 `l0.1→l0.2`）。取消回包由調度器∕關機程式在鎖內寫入等待紀錄後 `notify`， handler 原樣送出——**一次請求＝恰一個上線終態**（R07 可測）。
+
+### 5.3 `gate_state()`（G07＋V3-10 補齊停用態）
+
+啟用態（同 v3）：`{enabled:true, epoch, rate_per_min, burst, tokens, denied, waiters_total, waiters{}, cursor_bucket, active_visit, journal_ok:true}`（新增 `active_visit` 與 `journal_ok`）。
+
+停用／從未啟用：
 ```jsonc
-{ "enabled": true, "epoch": 3, "rate_per_min": 480, "burst": 240,
-  "tokens": 239.3, "denied": 12,
-  "waiters_total": 5, "waiters": {"591": 2, "sinyi": 3},
-  "cursor_bucket": "591" }
+{ "enabled": false, "epoch": 0,          // epoch=最後落帳 epoch；從未啟用=0，單調不回退
+  "rate_per_min": null, "burst": null, "tokens": null,
+  "denied": <累計，跨停用保留>, "waiters_total": 0, "waiters": {},
+  "cursor_bucket": null, "active_visit": null, "journal_ok": true }
 ```
+- re-enable：cursor∕active_visit∕deficit 重置；epoch 續增。
+- 觀測純度：**凍結時鐘（FakeClock）∕回包附 `now_w` 時間戳**驗證「讀取不寫回水位」；真時鐘下兩次讀取 tokens 可因時間前進而不同，不以此判錯（V3-10）。
+- 兩形 `state()` 零變更；單桶物件 gate 啟用時多 `waiters` 鍵。
 
-- 現行 `state()`（桶名映射）與 `state(bucket)`（單桶）**形狀零變更**——v2 在 `state()` 塞頂層 `gate` 鍵、與桶名 `gate` 衝突的問題由本方法消除。
-- gate 啟用時，單桶物件多一個 `"waiters": n` 鍵（文件化＋測試；停用時無此鍵）。
-- 讀取無副作用：回包 `tokens` 為 `(stored tokens, last_refill, now)` 的純函數「讀取瞬時值」，不寫回。
+### 5.4 稽核
+同 v3（`acquire_deny` 正典；`gate_enabled/disabled/reload`、`gate_waiter_cancelled`）＋新增：`gate_restored(epoch)`（開機自持久 epoch 恢復，**非**新過渡）、`gate_journal_failed(stage)`（fail-closed 進程）、`gate_bucket_retired(bucket)`。等待者每終態至多一條稽核不變。
 
-### 5.4 稽核（事件名用現行正典，G06）
-既有事件不動（拒單事件＝**`acquire_deny`**，v2 誤寫 `acquire_denied` 已改正）。新增：`gate_enabled(epoch, rate_per_min, burst, buckets_n)`、`gate_disabled(epoch)`、`gate_reload(epoch, change_summary)`、`gate_waiter_cancelled(reason: removed_bucket|policy_reload|shutdown)`。等待者**每個終態至多一條**稽核：GRANTED 由既有 `acquire_ok` 涵蓋、TIMED_OUT 由 `acquire_deny` 涵蓋、CANCELLED 用 `gate_waiter_cancelled`。
-
-## 6. 調度器：DRR＋等待者狀態機（本規格核心）
+## 6. 調度器
 
 ### 6.1 結構（governor 鎖內）
-- `waiters[bucket]`：FIFO；元素 `{seq(單調入隊序), trace_id, deadline, state, result, event}`。
-- `credit[bucket]`：**整數**差額；cap＝`max(2·w_max, 100)`；該桶佇列清空時 credit 歸零。
-- `cursor`：上次拜訪位置；`quantum[bucket] = gate_weight`（整數 1–100，預設 1）。
+- `waiters[bucket]`：FIFO（同桶先到先發）。
+- `deadline_heap`：**全部**等待者的最小堆 `(deadline, seq)`＋`id→waiter` 映射（V3-03）。
+- `deficit[bucket]`：整數；cap＝`max(2·w_max,100)`。
+- `cursor`：上一**完成**拜訪之桶；**`active_visit`：進行中拜訪（桶＋剩餘差額）——獨立於 cursor 持久保存（V3-01）**。
+- `quantum[bucket] = gate_weight`。
 
-### 6.2 等待者狀態機（G03；每等待者恰一個終態）
+### 6.2 等待者狀態機（同 v3，加註）
+WAITING→GRANTED／TIMED_OUT／CANCELLED；轉換只能自 WAITING、鎖內完成；重複喚醒冪等。**新增**：TIMED_OUT 可由 ①deadline 堆過期（含非隊頭）或 ②handler 自身 `cond.wait(剩餘 deadline)` 醒後**於鎖內重驗狀態**觸發——兩路徑共用同一個鎖內轉換函數，誰先到誰轉換，第二次到時狀態已非 WAITING 即回已定案結果（無雙回包）。
 
-```
-WAITING ──(鎖內選中)──→ GRANTED ：鎖內固定序列＝
-    │                   ① now >= deadline？是→改走 TIMED_OUT（逾時優先於發證）
-    │                   ② 重驗政策合格（reload 可能已撤桶∕撤閘）
-    │                   ③ 扣全局+桶令牌、佔槽、建證、落盤（EV_ACQ 帶 §7 欄）
-    │                   ④ result 寫入等待紀錄、state=GRANTED
-    │                   ⑤ set(event)
-    │                   喚醒執行緒「不重新決策」，原樣回傳紀錄中的 result
-    │                   ⇒ 一次請求＝一個回包＝一筆帳
-    ├─(鎖內 deadline 到、未被選中)→ TIMED_OUT ：回最終拒單（reason 依 §5.1 優先序）
-    ├─(§9 熱重載撤閘∕撤桶)──────→ CANCELLED ：reason=policy_reload|bucket_removed
-    └─(daemon 優雅關機)─────────→ CANCELLED ：reason=shutdown（先喚醒全部等待者再退出）
-```
-
-轉換只能自 `WAITING` 出發、鎖內完成；重複 set∕重複喚醒冪等；已 GRANTED 後斷線者，該證照帳照租約到期自然回收（本輪**不**做投递原子協議，誠實列 §15）。
-
-### 6.3 DRR 調度步（G01；偽代碼）
+### 6.3 schedule pass（V3-01∕02 重寫；每 pass 有界）
 
 ```
-def schedule_pass():                     # 冪等；喚醒執行緒∕通知∕新請求三路共用
-  while gate.tokens >= 1:
-    j = next_nonempty_ring(cursor)       # 環上找下一條非空佇列
-    if j is None: break
-    if not eligible(j):                  # 預檢∕桶令牌∕槽不合格：跳過並前移游標，
-      cursor = j; continue               #   不在不合格桶累積無限差額
-    credit[j] = min(credit[j] + quantum[j], cap)   # 每「拜訪」恰好加一次 quantum
-    while gate.tokens >= 1 and credit[j] >= 1 and waiters[j] and eligible(j):
-      w = pop_oldest(waiters[j])         # 桶內 FIFO；執行 §6.2 ①–⑤
-      credit[j] -= 1; cursor = j
-    if not waiters[j]: credit[j] = 0     # 空佇列不留差額
-    # 全局令牌不足而停在 j：游標不動，下次補水續發（DRR deferral，非飢餓）
+def schedule_pass(now):                       # 冪等；所有觸發路徑共用
+  refill_gate_and_buckets(now)
+  expire_due_waiters(now)                     # 走 deadline_heap，含非隊頭（V3-03）
+  inspected_no_grant = 0
+  while gate.tokens >= 1 and any_waiters() and inspected_no_grant < n_nonempty():
+    if active_visit is None:
+      j = next_nonempty_after(cursor)         # 跳過 retired
+      active_visit = j
+      deficit[j] = min(deficit[j] + quantum[j], cap)   # 每拜訪恰好一次量子
+    j = active_visit
+    if not waiters[j]:
+      deficit[j] = 0; finish_visit(j); inspected_no_grant += 1; continue
+    if not eligible(j):                       # 本地不合格（桶令牌/槽/熔斷/daily）
+      finish_visit(j)                         # 差額保留、受 cap；游標前移（裁定：
+      inspected_no_grant += 1; continue       #   保留有界餘額，下輪續用）
+    head = waiters[j][0]
+    if now >= head.deadline:
+      expire_waiter(head); continue           # 逾時優先於發證；不計拜訪
+    if deficit[j] < 1:
+      finish_visit(j); inspected_no_grant += 1; continue
+    commit_one_grant(head)                    # §6.2 ①–⑤ 原子序列（含落帳）
+    deficit[j] -= 1; inspected_no_grant = 0
+    if deficit[j] < 1 or not waiters[j] or not eligible(j):
+      finish_visit(j)                         # 完成拜訪：cursor=j, active_visit=None
+    # else: 全局令牌 <1 → active_visit 保留（V3-01：下次喚醒續拜訪同桶，
+    #       不再補量子）
+# pass 結束必終止：每迭代或發證（tokens 減 1）或 finish_visit；
+# inspected_no_grant 上限 = 非空桶數（V3-02）。
 ```
 
-- 新請求（含 `timeout_s=0`）一律在 §3② pass 之後才可能被直接發證；本桶有等待者即不得越過（同桶 FIFO）。
-- 冗餘通知只觸發 pass，**不產生 credit**（credit 只在拜訪時加）——回調數量不改變發證序列（A01 驗證點）。
+- 新請求（含 `timeout_s=0`）在 pass 之後才可直接被證；有合格輪次主張下一證→`queued_ahead`（§5.1）。
+- 冗餘通知只觸發 pass，不產生 deficit；`finish_visit`＝`cursor=j; active_visit=None`。
+- **中途不合格裁定（本規格明示）**：拜訪中變不合格→結束拜訪、**保留有界差額**、游標前移；下次再獲拜訪時**不補**量子（用餘額）。暫態公平性由 R01 變體量測並接受。
 
-### 6.4 公平性保證（條件式措辭，取代 v2 不實定理）
+### 6.4 公平性（V3-12：撤回數值上界）
+僅宣稱**條件式收斂**：桶有限、全局補率>0、調度器持續運作、桶連續有排隊需求且本地合格、未逾時→長期發證份額收斂 `w_j/Σw_active`；有限次他人發證內必獲證（**常數不宣稱**——需正式狀態模型＋R01 級軌跡驗證後才重新列數值界）。所有邊界條件（本地 rate∕熔斷∕daily∕槽∕逾時∕調度停止）同 v3 誠實條款。
 
-**條件式保證**：桶集合有限、全局補率 >0、調度器持續運作、某桶**連續有排隊需求且本地合格**、其等待者未逾時——則正整數權重保證它在**有限次他人發證內**獲證；飽和合格桶集合的長期發證份額收斂 `w_j / Σ w_active`。
-**邊界（誠實）**：本地 rate∕熔斷∕daily∕槽滿∕逾時∕調度器停止都會使「牆鐘存活」前提失效；有限 `timeout_s` 可能在排到之前就逾時——**v2「starvation impossible」措辭作廢**。
-**發證數上界**：單輪環中每桶至多被拜訪一次、每次至多發 `quantum`＋既存差額（cap 內）次證，故連續在隊合格桶的最長等待 ≤ `Σ_active quantum + cap` 次發證；時間上界＝該值 ÷ 全局補率。此證明**以 A01 確定性軌跡驗證後才算成立**（pending model validation）。
+### 6.5 pass 資源界（V3-02）
+每迭代三選一：發證（全局令牌 -1）、結束一次拜訪、過期一個等待者——皆嚴格遞減量，pass 必終止；**鎖內無等待、無回呼**。測試 R02：兩桶本地全滿＋全局有水→並發 `health`∕`complete` 必在有界時間回傳，調度執行緒不空轉。
 
-## 7. 狀態層與政策 epoch（G05；journal「事件 schema 變更」明說）
+### 6.6 喚醒∕計時協定（V3-03∕04）
+- 調度執行緒：`with cond:` `loop { pass(); arm = earliest_event_time(); cond.wait_until(arm) }`。生產者一律**持鎖** `cond.notify_all()`；`wait_until` 原子釋放∕重取鎖——無 clear/set 競態窗口。
+- handler（等待者本體）：同一 Condition 上 `wait(剩餘 deadline)`；醒後鎖內重驗狀態（§6.2）。
+- deadline 堆保證非隊頭等待者（W2 在 W1 後、deadline 較短）按**自身** deadline 準時 TIMED_OUT，並**自 FIFO 原位移除**∕計數∕恰一 signal（R03）。
+- 開機∕reload∕桶增刪後一律重算 `arm`；優雅關機：停接受→取消全部等待者（§5.2 回包）→排空（§8.3）→`cond` 喚醒調度緒令其退出→join。
 
-- **政策 epoch**：每次 enable∕disable∕reload 遞增；入稽核、快照與 journal。
-- **journal 新事件型別 `GEP`**（gate epoch transition）：`{epoch, action: enable|disable|reload, rate_per_min, burst, policy_hash}`。
-- **EV_ACQ 新增選填欄 `gw`**：發證瞬間全局後扣水 `{tokens, refill_ref_w, epoch}`（gate 啟用時必寫）。
-- **重放規則**：從快照（含 `gate{tokens, last_refill_w, epoch}`）依序重播——遇 `GEP` 切換 epoch；遇帶 `gw` 的 EV_ACQ **直接採納紀錄水位**（歷史絕不按今日速率推算），再由最後 epoch 補水至今；遇不帶 `gw` 的舊 EV_ACQ 不動全局。**缺帳∕亂序∕epoch 斷裂→fail closed（exit 3）**，與 H0-02 紀律同。
-- JSONL 信封不變，但**事件 schema 有新增**（GEP、gw）——v2「journal 格式零變更」宣稱作廢，在此明說。
-- 回滾相容：優雅關機＝最終快照＋截日誌（既有 H0-02 行為），回滾程序依 §12；舊 daemon 讀新快照＝未知鍵忽略（`version` 維持 1）。以 A06 實測為準。
-- 時鐘跳變∕長眠誤差維持 SPEC §12「誠實未測」同口徑。
+## 7. 狀態層與政策 epoch（V3-08∕11 重寫）
 
-## 8. 等待容量與超載（G09）
+- 事件同 v3：`GEP{epoch, action, rate_per_min, burst, policy_hash}`、EV_ACQ 選填 `gw{tokens, refill_ref_w, epoch}`。
+- **重放順序修正（V3-11）**：`_apply_event` 開頭**先判 `t==GEP` 再碰 `ev["b"]`**（現行 `statestore.py:275-281` 第一步取 `ev["b"]`，GEP 無此欄會炸——實查已證）。
+- **開機 epoch 語意（V3-11）**：快照/journal 帶已啟用 epoch→載入之，發 `gate_restored(epoch)` 稽核，**不**發新 GEP；載入完成後比對當前政策檔 hash 與最後 GEP 的 `policy_hash`：**不一致→以政策檔為準**，在接受流量前走 §9 staged reload（新 GEP 落帳）；一致→直接服務。
+- `gw` 精度：序列化 `%.6f`；重放容差＝水位誤差 ≤1e-6 令牌；補水一律以紀錄 `refill_ref_w`∕epoch 速率推算，**絕不用當下速率算歷史**。
+- 缺帳∕亂序∕epoch 斷裂∕hash 對不上→**fail closed（exit 3）**。
+- **reload 落帳順序（V3-08）**：見 §9——GEP **先** fsync 落帳，才准新 epoch 下任何 externally visible 動作；落帳∕模糊→fail closed，不宣稱記憶體回滾救回日誌。
+- JSONL 信封不變、事件 schema 新增（GEP、gw）如實記載。回滾相容同 v3（優雅關機＝快照＋截日誌）。
 
-- 上限＝§4 `max_waiters_total/per_bucket`；**登記前先閘**（admission control 在分配長住執行緒之前）。
-- 滿→立即 `queue_full` 拒單（0.5s 保守倒數，client 映射 RETRY_AFTER）；不排隊、不佔執行緒。
-- 常駐執行緒上界可推導＝併發連線數（listen backlog 128 之外由核心擋在 TCP 層）；每等待紀錄記憶體 <1KB 級。
-- 優雅關機：先喚醒全部等待者（CANCELLED=shutdown）再退出；測試斷言關機後計數歸零、無殭屍執行緒。
+## 8. 容量：三層各自有界（V3-05∕07）
 
-## 9. 熱重載單鎖交易（G13）
+### 8.1 等待紀錄層（WAITING）
+`max_waiters_total/per_bucket` **只約束 WAITING 紀錄**；滿→`queue_full`（0.5）確定回包，不排隊不佔資源。此層不約束執行緒數（v3 宣稱作廢）。
 
-偵測到 gate 相關變更時，於鎖內一次完成：
-1. 以**舊**速率補水至轉換時刻；
-2. `tokens = min(tokens, 新 burst)`（縮 burst 不餵免費水）；
-3. 套用新政策——`_build_states` **補刪除**已移除桶（現行只增不刪的缺陷一併修）；
-4. 撤閘∕撤桶∕超新上限的等待者依 §6.2 CANCELLED 收尾（回包確定）；
-5. 游標∕credit 全重置；epoch+1 寫 `GEP` 落盤；
-6. 喚醒受影響等待者。
-步驟中途異常→整體回滾至轉換前狀態並稽核 `gate_reload_failed`（崩潰路徑也要收尾）。disable→re-enable＝新 epoch、新水位（灌滿新 burst）。`breaker_reset` 不動全局。
+### 8.2 連線層（server，V3-05）
+- `server.max_workers`：以計數 semaphore 包住 handler 執行緒生命週期；**到頂時**：接受連線→寫一行 JSON-RPC error `server_overloaded`→關閉連線（與 `result.deny(queue_full)` 是兩條路：後者需已解析的 acquire 請求）。
+- `line_read_timeout_s`：首行（含 `\n`）讀取逾時→回 `bad_request` 行並關閉；`max_request_bytes`：超標同樣處理（防餵長行占線程）。
+- **移除** v3「backlog 128 由核心擋在 TCP 層／SYN 重傳」類比——AF_UNIX 無 SYN 隊（實查：`ThreadingUnixStreamServer` 於 dispatch 前即建執行緒）；`request_queue_size=128` 保留為 accept 佇列緩衝、不再充當資源界宣稱。
+- 測試 R05：300 條 idle∕半行連線＋waiter 上限 256→執行緒∕fd 有界、快速拒絕∕文件化背壓、**既有證的 `complete` 仍進得去**（complete 走 worker 限额內保留槽：`max_workers` 中恆預留 ≥8 給非 acquire 方法——參數寫死入文件）。
 
-## 10. 回歸錨與 CI（G16）
+### 8.3 優雅關機排空（V3-07）
+1. 停止 accept∕標記拒新請求（立即回 `daemon_shutdown`）；
+2. 鎖內取消全部等待者（各自 §5.2 回包入紀錄）；
+3. **有界排空 ≤2s**：讓 handler 把已定案回包寫出（daemon_threads 改為在 shutdown 路徑上 join with timeout）；
+4. 最終快照＋截日誌；5. 正常 `exit 0`。**0.15s `os._exit` 路徑僅保留為「排空逾時」的最後手段**，逾時即可能出現傳輸層斷線——文件明說：client 對 `acquire` 見傳輸錯誤視同未發單、可安全重試（無殭屍扣帳：未落帳的發證不存在）。
 
-- 合併門檻：repo 全綠＋**報 CI 實際 collected 數**（場景數 ≠ collected 數，v2 的「92＋26=118」是場景計數，改正）。
-- 外部合規包收編進 CI：job 以 **commit hash 釘死** `hermes-l0-conformance`，跑 12 案、印出釘選 hash 與種子。
-- 假隨機測試固定兩顆種子、**失敗時印種子**；CI∕nightly 另跑一組小規模擴充種子；任何失敗種子存為回歸 fixture。
-- 停用路徑零成本錨：政策無 gate → 全量現行測試零更動全綠。
+## 9. 桶退役與熱重載（V3-06∕08）
 
-## 11. 令牌桶包絡（G11；文件必載數學）
+### 9.1 桶退役（取代 v3「立即刪除」）
+政策移除桶→桶進入 **retired** 狀態：
+- 新 `acquire`→拒（現行 unknown bucket 語意：`DENY_POLICY/unknown_bucket`）；等待者全部 CANCELLED（`bucket_removed`，§5.2）。
+- **在途證∕closed 帳簿保留**至全部 outstanding 證結清（complete∕租約到期）且 journal 已壓實通過該水位——`complete()`（`core.py:283-341` 於 `gov.state` 搜尋permit）對 retired 桶**照樣一次結清**（R06）。
+- retired 桶於 `state()`∕快照帶 `"retired": true`；結清＋壓實後自快照∕`state()` 消失（永久識別號不回收重用：retired 名單留在快照防同名殭屍桶攔到舊證）。
+- 開機重放遇 retired 桶事件→照常建帳（歷史完整性）。
 
-滿水起步的令牌桶在長度 T 的視窗內至多發 `B + r·T` 證。例：`rate=480/min, burst=240` 的首分鐘上限＝720。本規格**不宣稱**「每分鐘 480 硬上限」；平均補率與滾動上限分開敘述；生產值待秒級實測核定（§4 experimental 標記）。
+### 9.2 staged reload（V3-08：先落帳、後可見）
+1. 鎖外：載入∕驗證新政策、**建構 staging 轉換**（新桶表、退役清單、受影響等待者清單）——此階段零副作用，失敗即原樣退出（舊狀態完整）。
+2. 鎖內：以舊速率補水；`tokens=min(tokens, 新burst)`；**先** `GEP(epoch+1).append(fsync)` 落帳（熔斷級 fsync：進 `FSYNC_KINDS`）。
+3. **落帳成功後**才執行可见轉換：套新政策、桶退役（§9.1）、取消受影響等待者（回包入紀錄）、游標∕active_visit∕deficit 重置、`notify_all`。
+4. 步 2 寫帳失敗∕結果模糊（partial write 可能：`statestore.append` 無交易原語，實查）→**fail closed**：不進入步 3、停止一切新發證（`gate_journal_failed`，reason `-1`）、daemon 以 exit 3 退出，等人工∕監理重啟；開機依 §7 hash 比對收斂。**不宣稱記憶體回滾能修復日誌。**
+5. disable→re-enable＝新 epoch∕新水位；`breaker_reset` 不動全局。
 
-## 12. 回滾程序（G14；取代 v2 不實宣稱）
+## 10. 回歸錨與 CI（V3-14 重寫）
 
-1. `shutdown`（管理面優雅關機→最終快照＋截日誌）；
-2. 政策檔**整段移除** `egress_gate` 與所有 `gate_weight`——舊 `policy.py` 嚴格模式連 `egress_gate: null` 都拒（`policy.py:57-59` 實查），v2「設 null 即回滾」對舊程式碼不成立，此處改正；
-3. 啟動釘選的舊版 daemon：讀快照（忽略 `gate` 未知鍵）、日誌已截空。
-若無法優雅關機（journal 帶 GEP/gw）：**不得直接 revert**——先以新版壓實至快照再走上述流程；A06 實測通過前，回滾宣稱標 **pending**。
+- **合規包發布方式**：`hermes-l0-conformance` 由本機 zip 改為 **vendored 進本 repo `conformance/`**（連同 `MANIFEST-sha256.txt` 逐檔校驗；CI 先驗 sha256 再跑 12 案）——取得路徑可重現，不再以未發布 zip 作 CI 硬依賴。
+- 前輪 H1 測試包（14 案）標記 **partial acceptance kit**：保留續跑，但**不得宣稱**覆蓋 v3 全量（其未觸及 `gate_state`∕`queue_full`∕取消∕連線層限額）；本檔 IF∕A∕R 系列補足後才可宣稱完整 v3 收編。
+- 合併門檻：repo collected 全綠（報 CI 實數）＋conformance 12＋H1 partial kit 續綠；固定兩顆種子、失敗印種子、失敗種子存回歸 fixture；跑序＝repo→L0 基線→H1，Linux/WSL2、CI 雙 Python 版本。
 
-## 13. 部署盤點（review 誠實條款）
-本地測試不能證明生產必經閘。上線前產出「必須改接 `acquire` 的 client 清單」入部署檔，逐項打勾；未接線者視同未受管。
+## 11. 令牌桶包絡（同 v3）
+長度 T 視窗至多 `B + r·T` 證（例 480∕240 首分鐘上限 720）；不宣稱每分鐘硬上限；生產值待秒級實測。
 
-## 14. 測試規格（場景制；collected 數報 CI）
+## 12. 回滾程序（同 v3，加註 GEP fsync）
+優雅關機→政策整段移除 `egress_gate`/`gate_weight`/`server` 新增鍵→起釘選舊版（忽略快照未知鍵）；無法優雅關機（journal 帶 GEP/gw）→先新版壓實再走流程；A06 實測前標 pending。新增：`server.*` 鍵同屬回滾時須移除的項（舊版嚴格模式照拒）。
 
-### 14.1 介面（政策∕契約∕client）
+## 13. 部署盤點（同 v3）
+
+## 14. 測試規格
+
+### 14.1 介面 IF-01～10（同 v3；IF-05 加測 `gate_weight: 1.0`→exit 2；IF-07 加測**未加引號** `591:` 鍵→exit 2；新增）
 | # | 內容 | 斷言 |
 |---|------|------|
-| IF-01 | `egress_gate: null`∕缺席 | exit 0、`gate_disabled` 稽核、`gate_state().enabled=false`、桶物件無 `waiters` 鍵 |
-| IF-02 | 缺 `rate_per_min`∕缺 `burst` | 各 exit 2（burst 無預設） |
-| IF-03 | `rate_per_min ∈ {0,-1,"x",true,600001}` | 各 exit 2 |
-| IF-04 | `burst ∈ {0,-3,"b",1e9}` | 各 exit 2 |
-| IF-05 | `gate_weight ∈ {0,101,1.5,"w",true}`；gate 停用時同測 | 各 exit 2（停用也驗證） |
-| IF-06 | 未知鍵∕`per_bucket > total` | exit 2 |
-| IF-07 | 桶名 `"591"`（YAML 引號） | RPC `acquire("591")` 可領證（G12） |
-| IF-08 | 飽和閘經**真 client＋真 UDS** | 拋 `EgressRetryAfter(code="global_rate_exhausted", retry_after_s>0)`；稽核**恰一條** `acquire_deny`；deny 不打 HTTP fixture（G06） |
-| IF-09 | `gate_state()` 三態（enable/disable/reload） | §5.3 形狀逐鍵；與兩形 `state` 並存零衝突；讀取前後水位不因讀而變 |
-| IF-10 | `retry_after_s` | 高流速亞毫秒情境進位後 ≥0.001；reason 依 §5.1 優先序確定性 |
+| IF-11 | 停用∕從未啟用 `gate_state()` | §5.3 停用 JSON 逐鍵（epoch/tokens=null/denied 保留規則） |
+| IF-12 | 取消三原因上線格式（§5.2） | 逐原因解析真 RPC 回包＋client 類別∕retry_after_s；恰一終態 |
+| IF-13 | `server_overloaded`∕首行逾時∕超長行 | 確定回包∕斷線行為依 §8.2；既有證 complete 不受影響 |
 
-### 14.2 功能（含審查指定 A 系列）
-| # | 內容 | 斷言 |
+### 14.2 功能 A∕FN 系列
+同 v3 之 A01–A10∕FN-01–15，**修正**：
+- A04：斷言改「令牌可用→發證排程延遲 ≤50ms p99（真鐘）＋FakeClock 零延遲」；降格只用 tick 時文件∕測試同步改列 `time_to_credit+1s`。
+- **A08 重寫（V3-15）**：灌滿 per-bucket∕total→`queue_full`；清理路徑斷言＝**deadline 過期∕優雅關機喚醒全部**（不再宣稱斷線即時除名）；計數終歸零。
+- **FN-14 重寫（V3-15）**：全部桶全程本地合格（預檢全開、無熔斷）、每桶排隊 ≥100、跨 ≥3 個量子輪次→**實測份額與權重比對（容差 ±5%）**，非零發證數不算過。
+- FN-11 改照 §9.2 staged 順序＋§9.1 退役語意。
+
+### 14.3 本輪指定紅綠測試 R01–R09（先在 v3 偽代碼上跑紅，再於 v4 修正後轉綠）
+| # | 設定 | 必過斷言（v3 偽代碼必須紅） |
 |---|------|------|
-| FN-01 | 相容錨：政策無 gate | 現行全量零更動全綠 |
-| **A01** 權重軌跡 | FakeClock；A:B＝3:1 飽和合格；每步 1 全局令牌；**變異冗餘回調數** | 長期計數收斂 3:1；回調數不改變發證序列；等權→文件化初始游標後嚴格 a,b,c（G01） |
-| **A02** 不得插隊 | A、B 排隊、閘空；持續注入 `timeout_s=0` 新到 A | 舊 B 輪次在**有界**次數全局發證內獲證；新 A 不得越過舊 A 等待者（G02） |
-| **A03** 原子競態 | 同一虛擬時刻並發：發證∕deadline∕CANCEL∕reload；強制重複喚醒 | 每等待者恰一終態、至多一證一扣帳、無佇列洩漏；`now>=deadline` 優先於發證（G03） |
-| **A04** 計時邊界 | t=0 抽乾、t=0.5 補水、等待者 deadline t=0.8、reaper tick t=1 | t≤0.8 獲證（喚醒執行緒承諾）；若降格只用 tick，測試與文件須同步改列 `time_to_credit+1s` 界（G04） |
-| **A05** epoch 重放 | `120→60`、`on→off→on`、burst 縮水、舊無閘 journal，各自 SIGKILL 於壓實前 | 重啟後首決策＝不中斷基準線同有效時刻結果（G05） |
-| **A06** 回滾實測 | 依 §12 流程＋釘選 pre-feature daemon | 舊 daemon 啟動成功、桶計數語意不變；非優雅情境標 pending 不得宣稱（G14） |
-| **A07** client∕稽核 | 飽和閘真 UDS 真 client（端到端收編 IF-08） | 同 IF-08 |
-| **A08** 容量上限 | 灌滿 per-bucket∕total；混逾時∕斷線；再放行他人 | `queue_full` 確定回包；執行緒∕計數不超上限、終歸零；關機喚醒全部（G09） |
-| **A09** 包絡與守恆 | 種子偽隨機跨桶到件；獨立參考令牌∕差額模型＋槽∕daily | 每證同滿父∕子包絡；探測計入全局閘；deny 零扣減；重放後守恆不變 |
-| **A10** 觀測一致性 | enable/disable/reload 下查兩形 state∕health∕gate_state | 形狀精確、同讀瞬水位∕waiters 自洽 |
-| FN-11 | 熱重載單鎖（§9 步 1–6） | 縮 burst 不免費水；撤桶者收 `bucket_removed`；epoch+1 落盤；游標重置；中途異常整體回滾 |
-| FN-12 | 壓實等價 | gate 欄∕gw 重放逐欄位等價 |
-| FN-13 | 半開探測 | 全局無水時探測不放；有水時探測**扣全局 1** |
-| FN-14 | 等待風暴 | 100 waiter（各自 timeout）＋飽和閘：**非零發證進度＋實測份額**，禁止「全數逾時仍綠」（G16） |
-| FN-15 | 滑動視窗 | 總量上限以**滑動視窗∕參考模型**驗證，非單點 60 分鐘斷言（G16） |
+| R01 | 兩桶恒合格、權重 3:1、全局 burst=1、每次喚醒補 1 水；**變異冗餘通知** | 前 8 張調度發證＝6A:2B；等權交替；burst∈{1,2,8} 重跑同收斂（游標版給 4:4→紅） |
+| R02 | 全局 1 水、兩非空桶全本地不合格；並發 `health`∕`complete` | pass 有界終止、health 回傳、調度緒不空轉（v3 `continue` 死圈→紅） |
+| R03 | 同桶 W1 deadline 10s、W2 0.1s、1s 前無水 | W2 於自身 deadline 附近 TIMED_OUT∕W1 留隊∕FIFO∕計數正確（v3 只看隊頭→紅） |
+| R04 | 在「算喚醒時刻→進入等待」視窗內注入通知 | 無丟失；等待者按時獲證；關機 join 調度緒（v3 Event clear/set 窗口→紅） |
+| R05 | 300 條 idle∕半行連線、waiter 上限 256 | 獨立的 worker 限額守住；complete 仍通行；既有證不受影響（v3 無此機制→紅） |
+| R06 | A 發證→reload 撤 A→complete 舊證；再測 SIGKILL∕租約到期 | 舊證被認得且恰一次結清；新 acquire 拒；重放帳簿完整至退役（v3 即刪→紅） |
+| R07 | 灌滿等待後分別觸發撤閘∕撤桶∕關機 | 逐原因 parse 真回包（IF-12）；恰一終態∕至多一條取消稽核；最大等待數＋慢 client 下關機排空 |
+| R08 | GEP append 前∕中∕後注錯＋SIGKILL | 無「 externally visible 發證使用 journal 中不存在的 epoch」；模糊→fail closed 拒開機 |
+| R09 | 全局有水但合格輪次主張下一證；他桶 `timeout_s=0` 新到 | 回 `queued_ahead`（非 `global_rate_exhausted`）＋0.5；排隊輪次獲證 |
 
-執行紀律：一案一 commit 一跑全量；IF→A→FN 逐案 red-green（先把修復退回、證明測試會紅，再修復）。
+執行紀律：一案一 commit 一跑全量；逐案 red-green（先退回修復證明紅）；種子固定、失敗印種子。
 
-## 15. 已知未解／誠實清單（併入 SPEC §12）
-1. GRANTED 後斷線：證照租約期內仍計帳，無投递原子協議（本輪非目標）。
-2. 斷線即時除名：v2「reaper 除名」宣稱**作廢**——現行同步 dispatch 無法於阻塞中偵測斷線；除名僅於 deadline 或優雅關機發生（G08 採「限縮承諾」方案；server→governor 顯式 cancel token 列後續輪）。
-3. 時鐘跳變∕長眠、壓實中途崩潰窗：維持 SPEC「誠實未測」清單。
+## 15. 誠實清單（併入 SPEC §12）
+1. GRANTED 後斷線：租約制計帳，無投遞原子協議（非目標）。
+2. 斷線即時除名作廢（除名僅於 deadline∕關機；cancel token 後續輪）。
+3. 時鐘跳變∕長眠、壓實中途崩潰窗：維持未測清單；`GEP` fsync＝kill -9 級，**斷電級另列 fsync 政策決定**（V3-08 尾註採納：power-loss durability 需單獨拍板）。
 4. 生產 client 收編率：以 §13 清單為準。
+5. 暫態公平（不合格桶差額保留策略的短期份額擾動）：R01 變體量測，不預宣稱。
 
 ## 16. 審查者請逐條覆核
-1. §6.3 DRR 偽代碼：游標保留∕跳過∕cap∕空佇列歸零規則下，A01 的 3:1 是否收斂？等權是否嚴格 RR？
-2. §6.2 狀態機①–⑤鎖內序列：有無雙回包∕雙扣帳∕殭屍佇列路徑？`now>=deadline` 優先序是否無縫？
-3. §3②∕§6.3 與 `timeout_s=0` 的互動：新請求是否殘留任何插隊窗口？
-4. §7 重放：GEP＋gw 是否足以跨 epoch 重建？「採納紀錄水位」與末 epoch 補水的交界有無雙計∕漏計？
-5. 喚醒執行緒：reload∕桶增刪下 wake 時刻計算正確性；reaper 兜底是否確不進承諾。
-6. §9 reload 單鎖：步 1–6 中途異常的收尾是否完整（崩潰路徑也要收尾）？
-7. §12 回滾：優雅關機前置如實；A06 未跑前標 pending 是否足夠？
-8. §14 每案斷言可否獨立覆核（有無「大概會好」型斷言）？
+1. §6.3：active_visit 跨喚醒規則下，R01 之 6:2 是否必現？中途不合格「保留有界差額＋下輪不補量子」的裁定有無新反例？
+2. §6.5 有界性論證（發證∕finish_visit∕expire 三 strictly-decreasing 量）是否成立？
+3. §6.6 Condition 協定：`wait_until`∕`notify_all` 持鎖紀律下還有無丟失通知路徑？
+4. §5.1 階段表：`queued_ahead`∕`queue_full` 邊界與 retry 語意有無歧義？
+5. §9.1 退役：SIGKILL∕壓實∕retired 名單三者交界有無殭屍桶∕帳簿洩漏路徑？
+6. §9.2 staged reload：GEP fsync 前後崩潰的每種組合，開機收斂（§7 hash 比對）是否唯一確定？
+7. §8.3 排空 2s 與「傳輸錯誤＝可安全重試」的論證是否如實？
+8. §14 R01–R09 可否獨立覆核（先紅後綠的對照基準是否明確）？
 
 ## 17. 拍板記錄
-- Q1 起手值：**暫緩**；experimental 標記、生產值待秒級實測（review 建議，Ed 同意方向）。
-- Q2 權重：**預設 1（＝Ed 純 RR 原案）**；要差異才手動設 1–100 整數（review 建議，Ed 同意方向）。
-- Q3 等待登記取代 20ms 輪詢：**准**，以 G01–G04∕G08∕G09 的原子交接∕計時∕容量定義為前提；首輪若縮水只做全局閘，**不得宣稱** FIFO∕加權∕防餓死（首輪即全套上，此條為防縮水條款）。
+- Q1 起手值暫緩（experimental）；Q2 權重預設 1、1–100 整數；Q3 換軌准、首輪不得縮水宣稱——皆同 v3。
+- **新增（V3-08 尾）**：斷電級 fsync 政策＝另案拍板，本規格僅承諾 kill -9 級。
+- **新增（V3-14）**：合規包改 vendored＋sha256；partial kit 不得冒充全量。
