@@ -152,6 +152,10 @@ class Governor:
                 "misconfig",
                 "啟用出口閘未設定 state-dir：決策狀態無法持久，拒絕啟動")
         self.store.load(self)
+        try:  # 開機讀檔基準：首個操作不得把「啟動即變更」誤記為熱重載
+            self._mtime = os.stat(self.policy_path).st_mtime_ns
+        except OSError:
+            pass
         self.started_at = time.time()
         audit.emit("daemon_start", version=__version__, policy_hash=self.policy_hash)
         self._reaper_stop = threading.Event()
@@ -171,18 +175,22 @@ class Governor:
             pol["lease_s"] = float(self.lease_override)
         return pol, sha
 
+    def _check_generation_caps(self, pol: dict):
+        """世代上限先驗（提案 §9）：任何狀態未動手前判定，超限＝驗證失敗。"""
+        for name in pol["buckets"]:
+            if (name not in self.state
+                    and self._gen_used.get(name, 0) + 1 > MAX_GENERATIONS_PER_NAME):
+                raise StateError(
+                    "validation",
+                    f"桶 {name}：世代數將超過 {MAX_GENERATIONS_PER_NAME} 上限")
+
     def _build_states(self):
         """政策→記憶體桶集。移除即退役（世代帳簿），同名重加＝新世代。
 
         世代上限（MAX_GENERATIONS_PER_NAME）在動任何狀態前先驗：重載超限
         ＝驗證失敗、現行政策不變（提案 §9）。
         """
-        for name in self.policy["buckets"]:
-            if (name not in self.state
-                    and self._gen_used.get(name, 0) + 1 > MAX_GENERATIONS_PER_NAME):
-                raise StateError(
-                    "validation",
-                    f"桶 {name}：世代數將超過 {MAX_GENERATIONS_PER_NAME} 上限")
+        self._check_generation_caps(self.policy)
         for name in list(self.state):
             if name not in self.policy["buckets"]:
                 self._retire_bucket(name)
@@ -290,6 +298,48 @@ class Governor:
             pol, sha = self._load(strict=False)
             if pol is None:
                 self._mtime = m  # 壞檔也記 mtime，避免每次操作重試刷日誌
+                return
+            gate_cfg = pol.get("egress_gate")
+            if gate_cfg is not None and isinstance(self.store, NullStore):
+                # 提案 §8：啟用閘需持久層；運行中才冒出閘＝配置錯誤，整檔拒收
+                self._mtime = m
+                self.audit.emit("policy_reload_failed",
+                                detail="啟用出口閘需 state-dir：政策未套用")
+                return
+            if (isinstance(self.store, StateStore)
+                    and (self.gate.enabled or gate_cfg is not None)):
+                # 5C staged 熱重載（提案 §8）：intent → GEP(fsync) → 可見
+                # 轉換 → 清 intent。先驗上限，超限連 intent 都不寫。
+                if (self.gate.enabled and gate_cfg is not None
+                        and sha == self.policy_hash
+                        and self.gate.policy_sha256 == canonical_sha256(pol)):
+                    self._mtime = m   # 檔被重寫但內容相同：不白推進代
+                    return
+                try:
+                    self._check_generation_caps(pol)
+                    action = ("disable" if gate_cfg is None
+                              else "enable" if not self.gate.enabled
+                              else "reload")
+                    post = None
+                    if action == "enable":
+                        post = float(gate_cfg["burst"])
+                    elif action == "reload":
+                        self.gate.refill()
+                        tok = self.gate.tokens
+                        post = min(float(gate_cfg["burst"]),
+                                   tok if tok is not None else 0.0)
+                    # GEP/intent 一律記完整 canonical 哈希（與開機矩陣同基準；
+                    # self.policy_hash 維持 policy_load 8 字元＝API 契約）
+                    self.store.transition(self, action,
+                                          sha256=canonical_sha256(pol),
+                                          effective=pol, post_tokens=post)
+                except (StateError, ValueError) as e:
+                    # 模糊寫入由 transition fail-closed（journal_ok=False）；
+                    # 記憶體未動，不記 mtime：磁碟復原後下一輪再試。
+                    self.audit.emit("policy_reload_failed", detail=str(e))
+                    return
+                self.policy_hash = sha
+                self._mtime = m
                 return
             old_pol, old_sha = self.policy, self.policy_hash
             self.policy, self.policy_hash, self._mtime = pol, sha, m
