@@ -112,7 +112,12 @@ class Waiter:
 
 class Governor:
     def __init__(self, policy_path: str, audit, seed=None, lease_override=None,
-                 store=None, clock=time.monotonic):
+                 store=None, clock=None):
+        # 契約：clock 為 None 時於「建構當下」解析 core.time.monotonic，
+        # 不在 def 期綁死——測試以替換 core.time 注入假時鐘（獨立合規閘
+        # l0_tests 依賴此契約）。
+        if clock is None:
+            clock = time.monotonic
         self.policy_path = policy_path
         self.audit = audit
         self.rng = random.Random(seed)
