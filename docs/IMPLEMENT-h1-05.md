@@ -5,9 +5,9 @@
 
 | 步 | 內容 | 產出物 | 狀態 |
 |---|------|--------|------|
-| 1 | 公開契約：SPEC v0.4／`l0.2`（§4.9∕§6.7∕§7∕§8∕§9∕§10∕§12）＋DESIGN v5 採納收斂 | `docs/SPEC.md` v0.4、`docs/DESIGN-global-gate.md` v5、本檔 | ☐ 進行中（本 commit） |
-| 2 | 狀態層：完整 GEP 套用、intent 檔六態開機矩陣、保守 rebase、定點精度、`l0.1→l0.2` 快照遷移、`(name,generation)` 退役帳簿 | `statestore.py`、遷移器、`tests/test_state_gate.py` | ☐ |
-| 3 | 調度器：等待者狀態機、有界 pass（64∕512）、持久 active visit、不合格丟棄餘額、Condition 喚醒、future-only 計時、deadline 全堆 | `core.py`、`tests/test_global_gate.py`（G01–G06…） | ☐ |
+| 1 | 公開契約：SPEC v0.4／`l0.2`（§4.9∕§6.7∕§7∕§8∕§9∕§10∕§12）＋DESIGN v5 採納收斂 | `docs/SPEC.md` v0.4、`docs/DESIGN-global-gate.md` v5、本檔 | ✅ 完成（CI 49751692995 success） |
+| 2 | 狀態層：完整 GEP 套用、intent 檔六態開機矩陣、保守 rebase、定點精度、`l0.1→l0.2` 快照遷移、`(name,generation)` 退役帳簿 | `statestore.py`、遷移器、`tests/test_gate_state.py` | ✅ 完成（CI 49753741105／49757306340）。政策驗證器 18 案（紅基線＝`canonical_sha256` 不存在）；狀態層 16 案（紅基線＝冷啟動無 GEP、intent 不拒服、NullStore 不拒啟）；全量 **126 passed**。**退役帳簿 `(name,generation)` 未完**（提案列於 §9 桶世代，維持本步尾刀） |
+| 3 | 調度器：等待者狀態機、有界 pass（64∕512）、持久 active visit、不合格丟棄餘額、Condition 喚醒、future-only 計時、deadline 全堆 | `core.py`、`tests/test_scheduler_gate.py`＋`tests/test_global_gate.py`（G01–G06…） | ✅ 代碼完成（`test_scheduler_gate.py` 12 案；紅基線＝舊碼無 `Waiter`∕`_scheduler_pass`∕`gate_state`，import 即敗）。AAABAAAB 權重公平∕失格丟量子∕`queued_ahead`∕burst-1 新來者 `global_rate_exhausted`∕`queue_full`∕期限恰一次終態（含非頭部）∕寫帳失敗回隊 fail-closed∕future-only 喚醒∕`gate_state()` 兩態同形 全綠；全量 **138 passed**。G01–G12 正式案屬第 6 步閘門。時鐘注入：`GateState`∕桶∕租約∕帳簿事件統一走 `Governor(clock=...)` |
 | 4 | 服務面：免緒 selector 預准入、工作緒池劃分、首行∕大小限制、`server_overloaded`、優雅關機排空→**exit 4** | `server.py`、`__main__.py`、systemd 檔 | ☐ |
 | 5 | 政策∕驗證器：`egress_gate`∕`server` 全表∕嚴格 int∕桶名字串∕啟用閘需 state-dir；熱重載 staged（intent→GEP fsync→可見轉換） | `policy.py`、`__main__.py`、IF 系列案 | ☐ |
 | 6 | 客戶端∕收斂：`EgressAcquireUncertain`、`gate_state()` 助手、映射表、vendored `conformance/`＋sha256、偽隨機模型閘（≥2 種子×≥2000 動作）、最終案數∕種子公布 | `egressd_client.py`、`conformance/`、`tests/test_gate_randomized.py` | ☐ |

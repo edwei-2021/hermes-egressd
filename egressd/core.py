@@ -25,7 +25,7 @@ from collections import deque
 from . import __version__, INTERFACE_VERSION
 from .policy import load as policy_load, PolicyError, canonical_sha256
 from .gate import GateState, fx
-from .statestore import (NullStore, StateError,          # noqa: F401 再匯出 StateError
+from .statestore import (NullStore, StateError, StateStore,          # noqa: F401 再匯出 StateError
                          EV_ACQ, EV_BRK, EV_CMP, EV_DEN, EV_LXP, EV_THR)
 
 
@@ -73,27 +73,80 @@ def _seconds_to_midnight() -> float:
     return max(1.0, 86400 - (now.tm_hour * 3600 + now.tm_min * 60 + now.tm_sec))
 
 
+class Waiter:
+    """l0.2 等待者：單向終態 WAITING→GRANTED|TIMED_OUT|CANCELLED|DENIED。
+
+    所有欄位只在 Governor 鎖內觸碰；handler 醒來只讀 result，不再二次發證。
+    """
+    __slots__ = ("seq", "bucket", "op", "trace_id", "deadline", "arrived",
+                 "state", "result")
+
+    def __init__(self, seq, bucket, op, trace_id, deadline, arrived):
+        self.seq = seq
+        self.bucket = bucket
+        self.op = op
+        self.trace_id = trace_id
+        self.deadline = deadline
+        self.arrived = arrived
+        self.state = "WAITING"
+        self.result = None
+
+
+class Waiter:
+    """l0.2 等待者：單向終態 WAITING→GRANTED|TIMED_OUT|CANCELLED|DENIED。
+
+    所有欄位只在 Governor 鎖內觸碰；handler 醒來只讀 result，不再二次發證。
+    """
+    __slots__ = ("seq", "bucket", "op", "trace_id", "deadline", "arrived",
+                 "state", "result")
+
+    def __init__(self, seq, bucket, op, trace_id, deadline, arrived):
+        self.seq = seq
+        self.bucket = bucket
+        self.op = op
+        self.trace_id = trace_id
+        self.deadline = deadline
+        self.arrived = arrived
+        self.state = "WAITING"
+        self.result = None
+
+
 class Governor:
     def __init__(self, policy_path: str, audit, seed=None, lease_override=None,
-                 store=None):
+                 store=None, clock=time.monotonic):
         self.policy_path = policy_path
         self.audit = audit
         self.rng = random.Random(seed)
         self.lease_override = lease_override
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()          # 可重入：調度 pass 可被外部持鎖呼叫
+        self.cond = threading.Condition(self._lock)   # l0.2：唯一喚醒通道
+        self._now = clock                             # 測試可注入假時鐘
+        # ---- l0.2 調度器狀態（全部僅鎖內觸碰） ----
+        self._seq = 0
+        self.wait_q: dict[str, deque] = {}
+        self.waiter_map: dict[int, Waiter] = {}
+        self.heap: list[tuple] = []                   # (deadline, seq) 全 WAITING
+        self._heap_stale = 0
+        self.waiters_total = 0
+        self.cursor: str | None = None                # 上一「完成」拜訪
+        self.active_bucket: str | None = None         # 跨通知/跨補水持久
+        self.remaining_quantum = 0
         self._mtime = 0
         self.policy, self.policy_hash = self._load(strict=True)
         self.state: dict[str, BucketState] = {}
         self._build_states()
         # H1-05：全域出口閘（l0.2）。RESTORED/啟用在 store.load 內的開機矩陣決定
-        self.gate = GateState()
+        self.gate = GateState(now=self._now)   # 與調度同基準（可注入假時鐘）
         # H0-02：決策即落盤。未給 state-dir → NullStore（行為同 v0.2）
         self.store = store or NullStore()
+        if isinstance(self.store, StateStore):
+            self.store.clock = self._now   # 帳簿事件時刻與調度同基準（l0.2）
         self.policy_sha256 = canonical_sha256(self.policy)
         if (self.policy.get("egress_gate") is not None
                 and isinstance(self.store, NullStore)):
             raise StateError(
-                "corrupt", "啟用出口閘未設定 state-dir：決策狀態無法持久，拒絕啟動")
+                "misconfig",
+                "啟用出口閘未設定 state-dir：決策狀態無法持久，拒絕啟動")
         self.store.load(self)
         self.started_at = time.time()
         audit.emit("daemon_start", version=__version__, policy_hash=self.policy_hash)
@@ -117,7 +170,9 @@ class Governor:
     def _build_states(self):
         for name, cfg in self.policy["buckets"].items():
             if name not in self.state:
-                self.state[name] = BucketState(name, cfg)
+                st = BucketState(name, cfg)
+                st.last_refill = self._now()   # 補水基準與治理器同鐘（l0.2）
+                self.state[name] = st
             else:
                 self.state[name].cfg = cfg
         self.policy_sha256 = canonical_sha256(self.policy)
@@ -155,9 +210,10 @@ class Governor:
             with self._lock:
                 self._reap_all()
                 self.store.compact_check(self)   # H0-02：壓實閘門（設計稿閾值）
+                self._notify()                   # 租約回收＝資格變更
 
     def _reap_all(self):
-        now = time.monotonic()
+        now = self._now()          # l0.2：租約期限與調度同基準（可注入假時鐘）
         for b in self.state.values():
             expired = [pid for pid, p in b.permits.items() if p["_deadline"] <= now]
             for pid in expired:
@@ -187,34 +243,343 @@ class Governor:
         if trace_id is not None and not isinstance(trace_id, str):
             raise RpcError("DENY_POLICY", "bad_params", "trace_id 需為字串或 None")
         self.reload_if_changed()
-        deadline = time.monotonic() + timeout_s
-        waited0 = time.monotonic()
-        while True:
-            with self._lock:
-                b = self.state.get(bucket)
-                if b is None:
-                    raise RpcError("DENY_POLICY", "unknown_bucket",
-                                   f"未註冊的桶 {bucket!r}")
-                self._reap_all()
-                self._rollover(b)
-                deny = self._prechecks(b)
-                if deny:
-                    return self._deny(b, deny, waited0)
+        now0 = self._now()
+        deadline = now0 + timeout_s
+        with self.cond:
+            b = self.state.get(bucket)
+            if b is None:
+                raise RpcError("DENY_POLICY", "unknown_bucket",
+                               f"未註冊的桶 {bucket!r}")
+            self._reap_all()
+            self._rollover(b)
+            deny = self._prechecks(b)          # 硬阻断：排隊前即時拒
+            if deny:
+                return self._deny(b, deny, now0)
+
+            if not self.gate.enabled:
+                # 非閘（l0.2 前）語意守舊：短睡輪詢，到期以最後理由拒
+                while True:
+                    d = self._try_issue(b, op, trace_id)
+                    if d.get("permit"):
+                        return self._publish(d, b, op, trace_id, now0)
+                    reason, retry_after = d["wait"]
+                    if self._now() >= deadline:
+                        return self._deny(self.state.get(bucket, b),
+                                          (reason, retry_after), now0)
+                    self.cond.wait(min(0.02, max(0.001, deadline - self._now())))
+                    self._reap_all()
+                    self._rollover(b)
+                    deny = self._prechecks(b)
+                    if deny:
+                        return self._deny(self.state.get(bucket, b), deny, now0)
+
+            # ---- l0.2 啟用閘：先替在先等待者跑有界 pass，新來者不搶令牌 ----
+            budget_out = self._scheduler_pass(self._now())
+            deny = self._prechecks(b)
+            if deny:
+                return self._deny(b, deny, now0)
+            if self.wait_q.get(bucket):
+                reason, retry_after = "queued_ahead", 0.5
+            else:
                 d = self._try_issue(b, op, trace_id)
                 if d.get("permit"):
-                    # 回給呼叫端的副本：內部欄 _deadline 不外洩，也不准動到庫存本體
-                    d = {"permit": {k: v for k, v in d["permit"].items()
-                                    if not k.startswith("_")}}
-                    self.audit.emit("acquire_ok", bucket=b.name, op=op,
-                                    trace_id=trace_id, permit_id=d["permit"]["permit_id"],
-                                    probe=d["permit"]["probe"],
-                                    waited_s=round(time.monotonic() - waited0, 3))
-                    return d
+                    return self._publish(d, b, op, trace_id, now0)
                 reason, retry_after = d["wait"]
-            if time.monotonic() >= deadline:
-                with self._lock:
-                    return self._deny(self.state[bucket], (reason, retry_after), waited0)
-            time.sleep(0.02)
+                if budget_out and reason in ("rate_exhausted", "no_slot",
+                                             "global_rate_exhausted"):
+                    reason = "queued_ahead"    # 較老合格輪次尚在
+            if timeout_s == 0:
+                return self._deny(b, (reason, retry_after), now0)
+            g = self.policy.get("egress_gate") or {}
+            cap_total = int(g.get("max_waiters_total", 256))
+            cap_bucket = int(g.get("max_waiters_per_bucket", 32))
+            if (self.waiters_total >= cap_total
+                    or len(self.wait_q.get(bucket, ())) >= cap_bucket):
+                return self._deny(b, ("queue_full", 0.5), now0)
+            w = self._enqueue(b, op, trace_id, deadline)
+            self._notify()
+        # ---- 等待迴圈：醒來只讀終態，不二次發證 ----
+        try:
+            while True:
+                with self.cond:
+                    if w.state == "GRANTED":
+                        return w.result
+                    if w.state in ("TIMED_OUT", "CANCELLED", "DENIED"):
+                        return w.result
+                    now = self._now()
+                    if now >= deadline:
+                        return self._expire_waiter(w, now)
+                    if self._scheduler_pass(now):
+                        continue               # ready 續跑：跳過沉睡
+                    self.cond.wait(self._next_wake(now))
+        finally:
+            with self.cond:
+                if w.state == "WAITING":
+                    self._remove_waiter(w, "CANCELLED")
+                    self._notify()
+
+    # ---------- l0.2 調度器（提案 §5/§6） ----------
+    READY_TO_CONTINUE = True
+    NO_READY_WORK = False
+
+    def _notify(self):
+        self.cond.notify_all()
+
+    def _scheduler_pass(self, now):
+        """有界 pass：≤64 發證∕≤512 拜訪。回 True=預算用盡須續跑。
+
+        自備持鎖（RLock 可重入）：測試與外部排程器可直接呼叫。
+        """
+        with self._lock:
+            return self._scheduler_pass_locked(now)
+
+    def _scheduler_pass_locked(self, now):
+        if not self.gate.enabled or self.waiters_total == 0:
+            return self.NO_READY_WORK
+        self.gate.refill(now)
+        self._expire_due(now)
+        self._deny_queued_hard_blocks(now)
+        grants = visits = 0
+        no_grant_visits: set = set()
+        while (self.gate.tokens is not None and self.gate.tokens >= 1.0
+               and self.waiters_total):
+            if grants == 64 or visits == 512:
+                return self.READY_TO_CONTINUE
+            if self.active_bucket is None:
+                j = self._next_nonempty_after(no_grant_visits)
+                if j is None:
+                    break                      # 整環零進展：等未來事件
+                self.active_bucket = j
+                self.remaining_quantum = self._weight(j)
+            j = self.active_bucket
+            visits += 1
+            q = self.wait_q.get(j)
+            if not q or not self._locally_eligible(j, now):
+                self.remaining_quantum = 0     # 不合格∕空隊：丟棄餘下量子
+                self._finish_visit(j)
+                no_grant_visits.add(j)
+                continue
+            w = q[0]
+            if now >= w.deadline:
+                self._expire_waiter(w, now)    # 期限與發證同輪：期限贏
+                continue
+            self._commit_grant(w, now)
+            self.remaining_quantum -= 1
+            grants += 1
+            no_grant_visits.clear()
+            if (self.remaining_quantum == 0 or not self.wait_q.get(j)
+                    or not self._locally_eligible(j, now)):
+                self.remaining_quantum = 0
+                self._finish_visit(j)
+        return self.NO_READY_WORK
+
+    def _ring(self):
+        return sorted(self.state)              # 穩定 (name) 序；世代＝第 5 步
+
+    def _next_nonempty_after(self, exclude):
+        ring = self._ring()
+        if not ring:
+            return None
+        start = 0
+        if self.cursor in ring:
+            start = ring.index(self.cursor) + 1
+        for k in range(len(ring)):
+            name = ring[(start + k) % len(ring)]
+            if self.wait_q.get(name) and name not in exclude:
+                return name
+        return None
+
+    def _finish_visit(self, j):
+        self.cursor = j
+        self.active_bucket = None
+        self.remaining_quantum = 0
+
+    def _weight(self, name):
+        b = self.state.get(name)
+        return max(1, int((b.cfg if b else {}).get("gate_weight", 1)))
+
+    def _locally_eligible(self, name, now):
+        b = self.state.get(name)
+        if b is None:
+            return False
+        self._rollover(b)
+        if self._prechecks(b) is not None:
+            return False
+        burst = float(b.cfg["burst"])
+        rate = float(b.cfg["rate_per_min"]) / 60.0
+        b.tokens = min(burst, b.tokens + max(0.0, now - b.last_refill) * rate)
+        b.last_refill = now
+        return b.tokens >= 1.0 and b.active < int(b.cfg["concurrency"])
+
+    def _enqueue(self, b, op, trace_id, deadline):
+        self._seq += 1
+        w = Waiter(self._seq, b.name, op, trace_id, deadline, self._now())
+        self.wait_q.setdefault(b.name, deque()).append(w)
+        self.waiter_map[w.seq] = w
+        import bisect
+        bisect.insort(self.heap, (w.deadline, w.seq))
+        self.waiters_total += 1
+        return w
+
+    def _remove_waiter(self, w, state):
+        q = self.wait_q.get(w.bucket)
+        if q and w in q:
+            q.remove(w)
+        self.waiter_map.pop(w.seq, None)
+        self.waiters_total -= 1
+        self._heap_stale += 1
+        w.state = state
+
+    def _expire_due(self, now):
+        while self.heap and self.heap[0][0] <= now:
+            _, seq = self.heap.pop(0)
+            w = self.waiter_map.get(seq)
+            if w is None:
+                self._heap_stale -= 1
+                continue
+            if w.state == "WAITING":
+                self._expire_waiter(w, now)
+        if self._heap_stale > 2 * max(1, len(self.waiter_map)):
+            self.heap = [(v.deadline, v.seq) for v in self.waiter_map.values()]
+            import heapq as _h
+            _h.heapify(self.heap)
+            self._heap_stale = 0
+
+    def _expire_waiter(self, w, now):
+        b = self.state.get(w.bucket)
+        self._remove_waiter(w, "TIMED_OUT")
+        w.result = self._deny_result(b, "wait_timeout", 0.5,
+                                     max(0.0, now - w.arrived))
+        self.audit.emit("gate_waiter_timed_out", bucket=w.bucket,
+                        seq=w.seq, waited_s=round(max(0.0, now - w.arrived), 3))
+        self._notify()
+        return w.result
+
+    def _deny_queued_hard_blocks(self, now):
+        for w in list(self.waiter_map.values()):
+            if w.state != "WAITING":
+                continue
+            b = self.state.get(w.bucket)
+            if b is None:
+                self._remove_waiter(w, "DENIED")
+                w.result = self._deny_result(None, "bucket_removed", None,
+                                             max(0.0, now - w.arrived))
+                continue
+            self._rollover(b)
+            hard = self._prechecks(b)
+            if hard:
+                self._remove_waiter(w, "DENIED")
+                w.result = self._deny_result(b, hard[0], hard[1],
+                                             max(0.0, now - w.arrived))
+
+    def _commit_grant(self, w, now):
+        b = self.state[w.bucket]
+        self._remove_waiter(w, "GRANTED")
+        try:
+            permit = self._issue(b, w.op, w.trace_id, probe=False)
+        except Exception:
+            # 寫帳失敗：不發布證、原封回隊，向上抛（fail-closed）
+            w.state = "WAITING"
+            self.wait_q.setdefault(w.bucket, deque()).appendleft(w)
+            self.waiter_map[w.seq] = w
+            self.waiters_total += 1
+            self._notify()
+            raise
+        w.result = {"permit": {k: v for k, v in permit.items()
+                               if not k.startswith("_")}}
+        self.audit.emit("acquire_ok", bucket=b.name, op=w.op,
+                        trace_id=w.trace_id,
+                        permit_id=w.result["permit"]["permit_id"],
+                        probe=False,
+                        waited_s=round(max(0.0, now - w.arrived), 3))
+        self.audit.emit("gate_granted", bucket=w.bucket, seq=w.seq,
+                        epoch=self.gate.epoch,
+                        post_tokens_fx=fx(self.gate.tokens or 0.0))
+        self._notify()
+
+    def _publish(self, d, b, op, trace_id, t0):
+        """直接發證路徑的统一出口（不外洩 _deadline）。"""
+        pub = {"permit": {k: v for k, v in d["permit"].items()
+                          if not k.startswith("_")}}
+        self.audit.emit("acquire_ok", bucket=b.name, op=op, trace_id=trace_id,
+                        permit_id=pub["permit"]["permit_id"],
+                        probe=pub["permit"]["probe"],
+                        waited_s=round(max(0.0, self._now() - t0), 3))
+        return pub
+
+    def _deny_result(self, b, reason, retry_after, waited_s):
+        """已有桶∕無桶的純拒答构造（副作用由呼叫端負責）。"""
+        protected = bool(b.cfg["protected"]) if b is not None else False
+        if b is not None:
+            b.counters["denied"] += 1
+        self.audit.emit("acquire_deny", bucket=(b.name if b else "?"),
+                        reason=reason,
+                        retry_after_s=retry_after,
+                        waited_s=round(waited_s, 3))
+        try:
+            self.store.append(EV_DEN, b=(b.name if b else "?"), r=reason)
+        except StateError:
+            raise
+        return {"deny": {"reason": reason, "retry_after_s": retry_after,
+                         "protected": protected,
+                         "waited_s": round(waited_s, 3)}}
+
+    def _next_wake(self, now):
+        """只排**嚴格未來且有用**的事件；無用事件不排零延遲全域補水。"""
+        cands = []
+        if self.heap:
+            cands.append(self.heap[0][0])      # 最早 WAITING 期限
+        if self.gate.enabled:
+            burst = float(self.gate.burst or 0)
+            tok = self.gate.tokens
+            if tok is not None and tok < burst and self.gate.rate_per_min:
+                s = self.gate.seconds_to_next(now)
+                if s > 0:
+                    cands.append(now + s)
+            for name in {w.bucket for w in self.waiter_map.values()
+                         if w.state == "WAITING"}:
+                b = self.state.get(name)
+                if b is None:
+                    continue
+                self._rollover(b)
+                burst_b = float(b.cfg["burst"])
+                rate = float(b.cfg["rate_per_min"]) / 60.0
+                if b.tokens < burst_b and rate > 0:
+                    cands.append(now + (1.0 - b.tokens) / rate
+                                 if b.tokens < 1.0 else now)
+                if b.active:
+                    cands.append(min(p["_deadline"] for p in b.permits.values()))
+                if b.open_until is not None:
+                    cands.append(b.open_until)
+                if b.cfg.get("daily") and b.daily_used >= b.cfg["daily"]:
+                    cands.append(now + _seconds_to_midnight())
+        future = [c for c in cands if c > now]
+        if not future:
+            return 0.05                          # 防護性重算（正常不可達）
+        return max(0.001, min(min(future) - now, 3600.0))
+
+    # ---------- l0.2 gate_state()（唯讀，不改餘額水位） ----------
+    def gate_state(self) -> dict:
+        with self._lock:
+            g = self.gate
+            now = time.monotonic()
+            projected = g.peek_tokens(now)
+            active_visit = None
+            if g.enabled and self.active_bucket is not None:
+                active_visit = {"bucket": self.active_bucket,
+                                "remaining_quantum": self.remaining_quantum}
+            return {
+                "enabled": g.enabled, "epoch": g.epoch,
+                "rate_per_min": g.rate_per_min, "burst": g.burst,
+                "tokens": projected, "denied": g.denied,
+                "waiters_total": self.waiters_total if g.enabled else 0,
+                "waiters": ({k: len(v) for k, v in self.wait_q.items()}
+                            if g.enabled else {}),
+                "cursor_bucket": self.cursor if g.enabled else None,
+                "active_visit": active_visit,
+                "journal_ok": self.store.journal_ok,
+                "observed_at_wall_s": round(now, 3),
+            }
 
     def _rollover(self, b: BucketState):
         today = _today()
@@ -224,7 +589,7 @@ class Governor:
 
     def _prechecks(self, b: BucketState):
         """回傳 (reason, retry_after_s) 表拒絕；None 表可繼續。"""
-        now = time.monotonic()
+        now = self._now()
         if b.open_until is not None:
             if b.cfg["protected"] or b.give_up:
                 # fail-closed／到頂：一律無倒數，等人工 breaker_reset（H1-02）
@@ -238,7 +603,7 @@ class Governor:
         return None
 
     def _try_issue(self, b: BucketState, op: str, trace_id) -> dict:
-        now = time.monotonic()
+        now = self._now()
         # H1-05 拒證分階段：全局令牌在桶令牌/探測名額之前（SPEC §6.7.3）。
         # 全局無水時不設探測旗、不扣桶令牌——探測名額不白耗。
         if self.gate.enabled and not self.gate.can_grant(now):
@@ -274,7 +639,7 @@ class Governor:
                   "trace_id": trace_id, "issued_at": round(now_wall, 3),
                   "expires_at": round(now_wall + lease, 3),
                   "lease_s": lease, "probe": probe,
-                  "_deadline": time.monotonic() + lease}
+                  "_deadline": self._now() + lease}
         b.permits[pid] = permit
         b.active += 1
         b.daily_used += 1
@@ -283,7 +648,7 @@ class Governor:
         # can_grant 檢查；失敗＝不變式被破壞，fail closed。
         gate_fields: dict = {}
         if self.gate.enabled:
-            if not self.gate.try_debit(now=time.monotonic()):
+            if not self.gate.try_debit(now=self._now()):
                 raise StateError("corrupt", "全域閘扣帳不一致（不變式破坏）")
             gate_fields = {"e": self.gate.epoch, "g": fx(self.gate.tokens)}
         # H0-02：領證即落盤（tk＝當下桶水位＋換算 wall 的補充基準）
@@ -303,7 +668,7 @@ class Governor:
         out = {"deny": {"reason": reason,
                         "retry_after_s": (None if retry_after < 0 else round(retry_after, 3)),
                         "protected": bool(b.cfg["protected"]),
-                        "waited_s": round(time.monotonic() - waited0, 3)}}
+                        "waited_s": round(self._now() - waited0, 3)}}
         self.audit.emit("acquire_deny", bucket=b.name, reason=reason,
                         retry_after_s=out["deny"]["retry_after_s"])
         self.store.append(EV_DEN, b=b.name)
@@ -388,10 +753,11 @@ class Governor:
                             bytes=(outcome or {}).get("bytes"),
                             trace_id=rec.get("trace_id"))
             self.store.append(EV_CMP, b=b.name, id=permit_id, h=hs, e=error)
+            self._notify()          # 槽位/熔斷變更：喚醒調度
             return {"ok": True, "late": late}
 
     def _on_throttle(self, b: BucketState, probe: bool):
-        now = time.monotonic()
+        now = self._now()
         b.counters["throttle"] += 1
         w = b.cfg["breaker"]["window_s"]
         b.throttles.append(now)
@@ -412,7 +778,7 @@ class Governor:
             b.give_up = True      # 冷卻到頂：之後停自動探測，只准人工 reset（H1-02）
         cooldown = min(raw * (1.0 + self.rng.uniform(0.0, float(br["jitter"]))),
                        float(br["max_s"]))    # jitter 後仍不得超過 max_s
-        b.open_until = time.monotonic() + cooldown
+        b.open_until = self._now() + cooldown
         b.opened_at_wall = time.time()
         b.probe_outstanding = False
         b.active_probe_id = None
@@ -423,6 +789,7 @@ class Governor:
         self.store.append(EV_BRK, b=b.name, ev="open", lvl=b.level,
                           until_w=round(time.time() + cooldown, 3),
                           gu=b.give_up, reason=reason)
+        self._notify()
 
     def _close_breaker(self, b: BucketState, via: str):
         if b.open_until is not None:
@@ -434,6 +801,7 @@ class Governor:
         b.give_up = False
         b.throttles.clear()
         self.store.append(EV_BRK, b=b.name, ev="close", via=via)
+        self._notify()
 
     # ---------- 查詢與管理 ----------
     def state_snapshot(self, bucket: str | None = None) -> dict:

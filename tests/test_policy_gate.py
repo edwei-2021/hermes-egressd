@@ -108,8 +108,9 @@ class TestServerKeys:
                                          "max_connections": 64}))
 
     def test_server_ranges(self):
-        for bad in ({"max_workers": 0}, {"max_workers": 513},
-                    {"max_connections": 1}, {"max_connections": 4097},
+        for bad in ({"max_workers": 0}, {"max_workers": 23},      # §2：≥24
+                    {"max_workers": 513},
+                    {"max_connections": 1}, {"max_connections": 8193},
                     {"line_read_timeout_s": 0.05}, {"line_read_timeout_s": 31},
                     {"max_request_bytes": 512}, {"max_response_bytes": 4095},
                     {"max_workers": 8.5}, {"unknown": 1}):

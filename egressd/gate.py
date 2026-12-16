@@ -23,13 +23,14 @@ def unfx(v: int) -> float:
 class GateState:
     """全局閘餘額。所有變更都在 Governor._lock 內；本類別不自帶鎖。"""
 
-    def __init__(self):
+    def __init__(self, now=time.monotonic):
+        self._now = now            # 與治理器同基準（可注入假時鐘）
         self.enabled = False
         self.epoch = 0                 # 0＝從未啟用（首次 GEP 必為 1）
         self.rate_per_min: float | None = None
         self.burst: int | None = None
         self.tokens: float | None = None
-        self.last_refill = time.monotonic()
+        self.last_refill = self._now()
         self.denied = 0                # 跨停用保留；快照持久
         self.policy_sha256: str | None = None
         self.journal_ok = True         # 日誌寫入失敗 → False（fail-closed）
@@ -39,7 +40,7 @@ class GateState:
         if (not self.enabled or self.rate_per_min is None
                 or self.tokens is None or self.burst is None):
             return
-        now = time.monotonic() if now is None else now
+        now = self._now() if now is None else now
         dt = max(0.0, now - self.last_refill)
         self.last_refill = now
         if dt:
@@ -58,7 +59,16 @@ class GateState:
             return True
         return False
 
-    def seconds_to_next(self, now: float | None = None) -> float:
+    def peek_tokens(self, now=None):
+        """唯讀投影餘額：絕不改寫存量水位（SPEC §6.7.4）。"""
+        if not self.enabled or self.tokens is None:
+            return None
+        t = self.last_refill if now is None else now
+        dt = max(0.0, t - self.last_refill)
+        return min(float(self.burst),
+                   self.tokens + dt * float(self.rate_per_min) / 60.0)
+
+    def seconds_to_next(self, now=None) -> float:
         """補滿 1 令牌所需秒數（retry_after 進位用）。停用回 0。"""
         if not self.enabled:
             return 0.0
@@ -75,7 +85,7 @@ class GateState:
         self.rate_per_min = float(rate)
         self.burst = int(burst)
         self.tokens = float(burst)     # 启用即滿新 burst
-        self.last_refill = time.monotonic()
+        self.last_refill = self._now()
         self.policy_sha256 = sha256
         self.epoch = epoch
 
@@ -91,4 +101,4 @@ class GateState:
         """保守重啟規則（提案 §8）：挾到 burst、基準=啟動時刻、不補停機水。"""
         if self.enabled and self.burst is not None and self.tokens is not None:
             self.tokens = min(float(self.burst), self.tokens)
-        self.last_refill = time.monotonic() if mono_now is None else mono_now
+        self.last_refill = self._now() if mono_now is None else mono_now

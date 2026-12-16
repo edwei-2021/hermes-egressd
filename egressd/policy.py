@@ -89,13 +89,13 @@ def _validate_server(s, gate_enabled, gate_total):
             raise PolicyError(f"server: 未知鍵 {k!r}")
     dflt = SERVER_DEFAULTS[gate_enabled]
     w = _int_strict(s.get("max_workers", dflt["max_workers"]),
-                    1, 512, "server.max_workers")
+                    24, 512, "server.max_workers")   # 提案 §2：24..512
     if gate_enabled and w < gate_total + 24:
         raise PolicyError(
             f"server.max_workers: 全域閘啟用時需 ≥ max_waiters_total+24"
             f"（{gate_total}+24），得到 {w}")
     c = _int_strict(s.get("max_connections", dflt["max_connections"]),
-                    2, 4096, "server.max_connections")
+                    2, 8192, "server.max_connections")   # §2：..8192
     if c < w + 1:
         raise PolicyError(
             f"server.max_connections({c}) 需 ≥ max_workers+1（{w + 1}）")

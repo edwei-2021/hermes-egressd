@@ -66,6 +66,7 @@ class StateError(Exception):
 
 
 class NullStore:
+    journal_ok = True   # 旁路模式無日誌可言，恒真
     """未啟用持久化時的全域 no-op（行為與 H0-02 之前的 main 完全一致）。"""
 
     def append(self, kind, **fields):
@@ -87,8 +88,9 @@ class NullStore:
 class StateStore:
     """journal＋snapshot 的單一寫入者。所有呼叫都在 Governor._lock 內。"""
 
-    def __init__(self, dir_path: str, audit):
-        self.dir = dir_path
+    def __init__(self, dir_path, audit, clock=time.time):
+        self.clock = clock    # 事件時刻基準（Governor 注入；預設實鐘）
+        self.dir = str(dir_path)
         self.audit = audit
         try:
             os.makedirs(dir_path, exist_ok=True)
@@ -108,6 +110,7 @@ class StateStore:
         self.lines = 0          # 快照後的日誌行數
         self.last_snap = time.time()
         self._fsync_b = 0       # 熔斷事件 fsync 計數（除錯用）
+        self.journal_ok = True               # 落盤失敗即 False（SPEC §6.7.3）
         self._gep_epochs: set[int] = set()   # 本輪重放見到的 GEP epoch
         self._needs_migration = False        # l0.1 快照 → 首個快照改寫 l0.2
 
@@ -119,14 +122,20 @@ class StateStore:
 
     def append(self, kind, **fields):
         self.seq += 1
-        rec = {"s": self.seq, "t": kind, "w": round(time.time(), 3)}
+        rec = {"s": self.seq, "t": kind, "w": round(self.clock(), 3)}
         rec.update(fields)
         j = self._journal()
-        j.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
-        j.flush()                       # 進核心頁快取：擋得住 kill -9
-        if kind in FSYNC_KINDS:
-            os.fsync(j.fileno())        # 熔斷轉換：代價可接受（設計稿 §5）
-            self._fsync_b += 1
+        try:
+            j.write(json.dumps(rec, ensure_ascii=False,
+                               separators=(",", ":")) + "\n")
+            j.flush()                   # 進核心頁快取：擋得住 kill -9
+            if kind in FSYNC_KINDS:
+                os.fsync(j.fileno())    # 熔斷轉換：代價可接受（設計稿 §5）
+                self._fsync_b += 1
+        except OSError as e:
+            # 落盤失敗：journal_ok 永久 False，決策端據此 fail-closed（exit 3）
+            self.journal_ok = False
+            raise StateError("io", f"日誌落盤失敗：{e}")
         self.lines += 1
 
     # ---------------- l0.2：轉換意圖＋GEP（提案 §8 邊界） ----------------
@@ -205,7 +214,7 @@ class StateStore:
             g.enable(gate_cfg["rate_per_min"], gate_cfg["burst"],
                      sha256, epoch)
             g.tokens = float(post_tokens)     # reload：clamp 後水位
-            g.last_refill = time.monotonic()
+            g.last_refill = self.clock()
         gov._install_effective_policy(effective)
         self.clear_intent()
         gov.audit.emit({"enable": "gate_enabled", "reload": "gate_reloaded",

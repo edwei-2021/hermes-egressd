@@ -66,6 +66,9 @@ def main(argv=None):
         print(f"政策非法，拒絕啟動: {e}", file=sys.stderr)
         return 2
     except StateError as e:
+        if e.code == "misconfig":   # 啟用閘∕空 state-dir＝設定誤用（SPEC §4.9）
+            print(f"設定誤用，拒絕啟動: {e.message}", file=sys.stderr)
+            return 2
         audit.emit("state_corrupt", code=e.code, detail=e.message)
         print(f"狀態層拒絕啟動（{e.code}），fail-closed: {e.message}",
               file=sys.stderr)
