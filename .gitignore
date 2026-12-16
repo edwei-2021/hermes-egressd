@@ -8,4 +8,9 @@ conformance/h1-test-results/
 conformance/read_report.py
 conformance/parse_logs.py
 conformance/peek.py
+conformance/peek2.py
+conformance/peek3.py
+conformance/peek4.py
+conformance/peek5.py
+conformance/peek6.py
 conformance/rerun_stages.py
