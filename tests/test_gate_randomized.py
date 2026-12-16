@@ -6,7 +6,7 @@ Governor＋StateStore。動作空間：acquire（即刻∕等待）∕complete�
 種子∕虛擬時間∕動作日誌尾段（可重放）。
 
 監護的不變量：
-  I1 全域信封：任何时刻已發證累計 ≤ 起始水位 + Σ rate×Δt（逐段累計，
+  I1 全域信封：任何時刻已發證累計 ≤ 起始水位 + Σ rate×Δt（逐段累計，
      重載段用該段費率；clamp 只會更少）。
   I2 permit 狀態機：同 permit_id 首次結帳至多一次；未領的證不可結。
   I3 桶併行：任一波段 in-flight ≤ 該桶該世代 concurrency。
