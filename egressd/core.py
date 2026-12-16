@@ -121,6 +121,7 @@ class Governor:
         self._lock = threading.RLock()          # 可重入：調度 pass 可被外部持鎖呼叫
         self.cond = threading.Condition(self._lock)   # l0.2：唯一喚醒通道
         self._now = clock                             # 測試可注入假時鐘
+        self._draining = False            # 優雅關機中：拒新＋遣散等待者
         # ---- l0.2 調度器狀態（全部僅鎖內觸碰） ----
         self._seq = 0
         self.wait_q: dict[str, deque] = {}
@@ -250,30 +251,16 @@ class Governor:
             if b is None:
                 raise RpcError("DENY_POLICY", "unknown_bucket",
                                f"未註冊的桶 {bucket!r}")
+            if self._draining:
+                # 優美關機進行中：不排隊、即刻拒（提案 §3 終態表）
+                return self._deny_result(b, "daemon_shutdown", 0.5, 0.0)
             self._reap_all()
             self._rollover(b)
             deny = self._prechecks(b)          # 硬阻断：排隊前即時拒
             if deny:
                 return self._deny(b, deny, now0)
 
-            if not self.gate.enabled:
-                # 非閘（l0.2 前）語意守舊：短睡輪詢，到期以最後理由拒
-                while True:
-                    d = self._try_issue(b, op, trace_id)
-                    if d.get("permit"):
-                        return self._publish(d, b, op, trace_id, now0)
-                    reason, retry_after = d["wait"]
-                    if self._now() >= deadline:
-                        return self._deny(self.state.get(bucket, b),
-                                          (reason, retry_after), now0)
-                    self.cond.wait(min(0.02, max(0.001, deadline - self._now())))
-                    self._reap_all()
-                    self._rollover(b)
-                    deny = self._prechecks(b)
-                    if deny:
-                        return self._deny(self.state.get(bucket, b), deny, now0)
-
-            # ---- l0.2 啟用閘：先替在先等待者跑有界 pass，新來者不搶令牌 ----
+            # ---- 統一調度路徑（l0.2）：閘僅影響全域扣帳，不是第二套等待機制
             budget_out = self._scheduler_pass(self._now())
             deny = self._prechecks(b)
             if deny:
@@ -293,7 +280,8 @@ class Governor:
             g = self.policy.get("egress_gate") or {}
             cap_total = int(g.get("max_waiters_total", 256))
             cap_bucket = int(g.get("max_waiters_per_bucket", 32))
-            if (self.waiters_total >= cap_total
+            if self.gate.enabled and (
+                    self.waiters_total >= cap_total
                     or len(self.wait_q.get(bucket, ())) >= cap_bucket):
                 return self._deny(b, ("queue_full", 0.5), now0)
             w = self._enqueue(b, op, trace_id, deadline)
@@ -863,10 +851,25 @@ class Governor:
     def health(self) -> dict:
         return {"status": "ok", "version": __version__,
                 "interface_version": INTERFACE_VERSION,
+                "api_version": INTERFACE_VERSION,
                 "uptime_s": round(time.time() - self.started_at, 1),
                 "buckets": sorted(self.state), "policy_hash": self.policy_hash}
 
     def shutdown(self):
+        with self.cond:
+            self._draining = True
+            # 優雅關機遣散：等待者一律 daemon_shutdown（RETRY_AFTER 0.5）
+            for w in list(self.waiter_map.values()):
+                waited = max(0.0, self._now() - w.arrived)
+                self._remove_waiter(w, "DENIED")
+                w.result = {"deny": {"reason": "daemon_shutdown",
+                                     "retry_after_s": 0.5,
+                                     "protected": False,
+                                     "waited_s": round(waited, 3)}}
+                self.audit.emit("acquire_deny", bucket=w.bucket,
+                                reason="daemon_shutdown",
+                                retry_after_s=0.5, waited_s=round(waited, 3))
+            self.cond.notify_all()
         self._reaper_stop.set()
         # H0-02：優雅關機＝落完整快照＋截日誌 → 重啟零重放
         try:

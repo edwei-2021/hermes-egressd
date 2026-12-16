@@ -39,7 +39,7 @@ def main(argv=None):
     from .audit import AuditLog
     from .policy import PolicyError
     from .core import Governor
-    from .server import EgressdServer, DATA_METHODS, ADMIN_METHODS
+    from .server import Daemon
     from .statestore import StateStore, StateError
     audit = None
     try:
@@ -74,14 +74,16 @@ def main(argv=None):
               file=sys.stderr)
         return 3
     admin_path = a.admin_socket or (a.socket + ".admin")
-    srv = EgressdServer(a.socket, gov, methods=DATA_METHODS, mode=0o660)
-    adm = EgressdServer(admin_path, gov, methods=ADMIN_METHODS, mode=0o600)
-    import threading
-    threading.Thread(target=adm.serve_forever, daemon=True).start()
+    try:
+        daemon = Daemon(gov, a.socket, admin_path)
+    except ValueError as e:      # 池容量不足以容納等待者＝設定誤用
+        print(f"設定誤用，拒絕啟動: {e}", file=sys.stderr)
+        return 2
     print(f"egressd {__version__} listening on {a.socket} "
           f"(admin {admin_path})", flush=True)
+    code = 0
     try:
-        srv.serve_forever()
+        code = daemon.serve()    # 優雅關機：排空 0／排空逾時 4
     except KeyboardInterrupt:
         pass
     finally:
@@ -90,7 +92,7 @@ def main(argv=None):
                 os.unlink(p)
             except OSError:
                 pass
-    return 0
+    return code
 
 
 if __name__ == "__main__":

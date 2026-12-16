@@ -158,7 +158,7 @@ def test_client_helpers_state_health(daemon, site):
     c = EgressClient(daemon.sock)
     h = c.health()
     assert h["status"] == "ok"
-    assert h["interface_version"] == "l0.1"   # 介面版號（對帳#1）
+    assert h["interface_version"] == "l0.2"   # 介面版號（對帳#1；H1-05 昇版）
     assert c.state()["fixture"]["counters"]["acquired"] == 0
     c.get(site.url("/ok"))
     assert c.state("fixture")["counters"]["acquired"] == 1

@@ -5,4 +5,4 @@
 """
 __version__ = "0.1.0"
 #: 介面版號（上層只認這個，升級採「只加不改不刪」；審查裁決對帳#1）
-INTERFACE_VERSION = "l0.1"
+INTERFACE_VERSION = "l0.2"
