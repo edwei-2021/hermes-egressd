@@ -6,6 +6,10 @@
     EgressBlocked     breaker_open（熔斷中）
     EgressBudget      daily_budget（當日預算用盡）
     EgressPolicy      政策層拒絕（未知桶/無域名映射/協議錯誤）
+ l0.2（SPEC §6.7.8）：acquire 傳輸層失敗∕回包遺失→EgressAcquireUncertain
+ ——本客戶端**絕不自動重試 acquire**、無證絕不發 HTTP；應用層如需顯式
+ 重試，必須自行文件化「可能多扣一張∕一條租約」（acquire 無冪等鍵）；
+ complete 屬冪等結帳，同 permit_id 可安全重試（本客戶端極力重試 3 次）。
 
 注意：本客戶端會讀取完整 response body（bytes 需回報給歸證），
 呼叫端拿到的 requests.Response.content 已就緒。
@@ -40,8 +44,30 @@ class EgressComplete(EgressError):
     class_ = "DENY_POLICY"
 
 
-_DENY_MAP = {"rate_exhausted": EgressRetryAfter, "no_slot": EgressRetryAfter,
-             "breaker_open": EgressBlocked, "daily_budget": EgressBudget}
+# l0.2 拒證映射（SPEC §6.7.3＋§6.7.8 增補）：第一命中即回
+_DENY_MAP = {
+    "rate_exhausted": EgressRetryAfter, "no_slot": EgressRetryAfter,
+    "global_rate_exhausted": EgressRetryAfter, "queued_ahead": EgressRetryAfter,
+    "queue_full": EgressRetryAfter, "wait_timeout": EgressRetryAfter,
+    "gate_disabled": EgressRetryAfter, "daemon_shutdown": EgressRetryAfter,
+    "server_overloaded": EgressRetryAfter,
+    "breaker_open": EgressBlocked, "bucket_removed": EgressBlocked,
+    "state_unavailable": EgressBlocked,
+    "daily_budget": EgressBudget,
+    "unknown_bucket": EgressPolicy,
+}
+# 協定錯誤（JSON-RPC error 幀）映射：未列者維持 EgressPolicy
+_ERR_MAP = {"server_overloaded": EgressRetryAfter,
+            "state_unavailable": EgressBlocked}
+
+
+class EgressAcquireUncertain(EgressError):
+    """acquire 傳輸層失敗∕回包遺失＝結果未確定（SPEC §6.7.8 第五類）。
+
+    領證請求可能已在 daemon 成交。鐵律：絕不自動重試 acquire、無證絕不
+    發 HTTP；應用層如需顯式重試，必須文件化「可能多扣一張∕一條租約」
+    （H1 範圍 acquire 無冪等鍵）。"""
+    class_ = "UNCERTAIN"
 
 
 class EgressClient:
@@ -69,12 +95,26 @@ class EgressClient:
                 if not chunk:
                     raise EgressPolicy("conn_closed", "daemon 提前關閉連線")
                 buf += chunk
+        except (OSError, EgressPolicy) as e:
+            # acquire 的傳輸層失敗∕回包遺失＝結果未確定：不重試、不發 HTTP
+            if method == "acquire":
+                raise EgressAcquireUncertain(
+                    "acquire_uncertain",
+                    f"領證結果未確定（daemon 可能已成交）：{e}") from e
+            raise
         finally:
             s.close()
-        msg = json.loads(buf.decode("utf-8"))
+        try:
+            msg = json.loads(buf.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as e:
+            if method == "acquire":
+                raise EgressAcquireUncertain(
+                    "acquire_uncertain", f"領證回包無法解讀：{e}") from e
+            raise
         if "error" in msg:
             e = msg["error"]
-            raise EgressPolicy(e.get("code", "?"), e.get("message", "?"))
+            cls = _ERR_MAP.get(e.get("code"), EgressPolicy)
+            raise cls(e.get("code", "?"), e.get("message", "?"))
         return msg["result"]
 
     def _load_domains(self):
@@ -143,14 +183,22 @@ class EgressClient:
                           f"{ce}（原例外 {e!r}）", file=sys.stderr)
                 raise
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            try:
-                self._rpc("complete", {
-                    "permit_id": permit_id,
-                    "outcome": {"http_status": resp.status_code,
-                                "latency_ms": round(elapsed_ms, 1),
-                                "bytes": len(body)},
-                    "error": None}, timeout=rpc_to)
-            except Exception as ce:
+            outcome = {"http_status": resp.status_code,
+                       "latency_ms": round(elapsed_ms, 1),
+                       "bytes": len(body)}
+            # complete 同 permit_id 可安全重試（SPEC §6.7.8）：先極力歸證
+            ce = None
+            for attempt in range(3):
+                try:
+                    self._rpc("complete", {"permit_id": permit_id,
+                                           "outcome": outcome, "error": None},
+                              timeout=rpc_to)
+                    ce = None
+                    break
+                except Exception as err:
+                    ce = err
+                    time.sleep(0.2 * (attempt + 1))
+            if ce is not None:
                 raise EgressComplete("complete_failed",
                                      f"permit {permit_id} 歸證失敗：{ce}") from ce
             if resp.is_redirect and "location" in resp.headers:
@@ -173,6 +221,7 @@ class EgressClient:
     def post(self, url, **kw): return self.request("POST", url, **kw)
 
     def state(self, bucket=None):   return self._rpc("state", {"bucket": bucket})
+    def gate_state(self):           return self._rpc("gate_state", {})
     def health(self):               return self._rpc("health", {})
     def close(self):                self.session.close()
 
