@@ -128,10 +128,14 @@ def test_policy_change_triggers_reload_gep(tmp_path):
 def test_no_refill_downtime(tmp_path):
     b = Boot(tmp_path)
     gov = b.boot(gate_policy(rate=60000.0, burst=1000))   # 1000 令牌/秒
+    t0 = time.monotonic()
     for _ in range(5):
         gov.acquire("fixture", "op", timeout_s=0)
     tok = gov.gate.tokens
-    assert tok < 996.0
+    elapsed = time.monotonic() - t0
+    # 可推導信封：初始 1000 − 5 張證＋領證窗口內的牆鐘補水（1000/s×Δt）。
+    # 定值上限（996）在慢機上會假紅，故以實測 Δt 推容許量。
+    assert tok < 1000.0 - 5.0 + 1000.0 * elapsed + 1e-6
     b.close()
     time.sleep(0.5)                                        # 停機 0.5s＝+500 水
     gov2 = b.boot(gate_policy(rate=60000.0, burst=1000))
