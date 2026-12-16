@@ -151,7 +151,10 @@ class Governor:
             raise StateError(
                 "misconfig",
                 "啟用出口閘未設定 state-dir：決策狀態無法持久，拒絕啟動")
-        self.store.load(self)
+        # 重播路徑（GEP→退役→遣散）會經 _notify，契約要求持鎖——
+        # 與熱重載走同一把 RLock，啟動/運行兩階段鎖慣例一致。
+        with self._lock:
+            self.store.load(self)
         try:  # 開機讀檔基準：首個操作不得把「啟動即變更」誤記為熱重載
             self._mtime = os.stat(self.policy_path).st_mtime_ns
         except OSError:
