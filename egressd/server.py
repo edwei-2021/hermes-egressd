@@ -176,8 +176,8 @@ class Daemon:
                     f"方法 {method} 不允許於此 socket"))
             else:
                 self._respond(conn, _err_line(
-                    rid, "DENY_POLICY", "method_not_found",
-                    f"未知方法 {method}"))
+                    rid, "DENY_POLICY", "unknown_method",
+                    f"無此方法 {method!r}"))
             return
         pool = self._pool_of(method)
         if not self._sems[pool].acquire(blocking=False):
@@ -235,16 +235,16 @@ class Daemon:
                              params.get("trace_id"))
         if method == "complete":
             return g.complete(params.get("permit_id"), params.get("outcome"),
-                              params.get("error"), params.get("http_status"))
+                              params.get("error"))
         if method == "breaker_reset":
             return g.breaker_reset(params.get("bucket"),
-                                   params.get("reason", ""))
+                                   params.get("reason"))
         if method == "state":
-            return g.state_snapshot()
+            return g.state_snapshot(params.get("bucket"))
         if method == "gate_state":
             return g.gate_state()
         if method == "domains":
-            return g.domains_snapshot()
+            return g.domains_map()
         if method == "policy_get":
             return g.policy_get()
         if method == "health":
@@ -253,8 +253,8 @@ class Daemon:
             g.shutdown()
             self._shutdown_requested = True
             return {"ok": True, "version": __version__}
-        raise RpcError("DENY_POLICY", "method_not_found",
-                       f"未知方法 {method}")
+        raise RpcError("DENY_POLICY", "unknown_method",
+                       f"無此方法 {method!r}")
 
     # ---------- selector 主迴圈 ----------
     def _close(self, conn):

@@ -77,11 +77,14 @@ class Waiter:
     """l0.2 等待者：單向終態 WAITING→GRANTED|TIMED_OUT|CANCELLED|DENIED。
 
     所有欄位只在 Governor 鎖內觸碰；handler 醒來只讀 result，不再二次發證。
+    last_reason∕last_retry：入隊∕拜訪時記錄的最後軟性理由——停用閘守舊
+    （l0.1：到期以最後理由拒）；啟用閘一律 `wait_timeout`（SPEC §3 表）。
     """
     __slots__ = ("seq", "bucket", "op", "trace_id", "deadline", "arrived",
-                 "state", "result")
+                 "state", "result", "last_reason", "last_retry")
 
-    def __init__(self, seq, bucket, op, trace_id, deadline, arrived):
+    def __init__(self, seq, bucket, op, trace_id, deadline, arrived,
+                 last_reason=None, last_retry=None):
         self.seq = seq
         self.bucket = bucket
         self.op = op
@@ -90,25 +93,8 @@ class Waiter:
         self.arrived = arrived
         self.state = "WAITING"
         self.result = None
-
-
-class Waiter:
-    """l0.2 等待者：單向終態 WAITING→GRANTED|TIMED_OUT|CANCELLED|DENIED。
-
-    所有欄位只在 Governor 鎖內觸碰；handler 醒來只讀 result，不再二次發證。
-    """
-    __slots__ = ("seq", "bucket", "op", "trace_id", "deadline", "arrived",
-                 "state", "result")
-
-    def __init__(self, seq, bucket, op, trace_id, deadline, arrived):
-        self.seq = seq
-        self.bucket = bucket
-        self.op = op
-        self.trace_id = trace_id
-        self.deadline = deadline
-        self.arrived = arrived
-        self.state = "WAITING"
-        self.result = None
+        self.last_reason = last_reason
+        self.last_retry = last_retry
 
 
 class Governor:
@@ -284,7 +270,8 @@ class Governor:
                     self.waiters_total >= cap_total
                     or len(self.wait_q.get(bucket, ())) >= cap_bucket):
                 return self._deny(b, ("queue_full", 0.5), now0)
-            w = self._enqueue(b, op, trace_id, deadline)
+            w = self._enqueue(b, op, trace_id, deadline,
+                              wait=(reason, retry_after))
             self._notify()
         # ---- 等待迴圈：醒來只讀終態，不二次發證 ----
         try:
@@ -322,11 +309,16 @@ class Governor:
             return self._scheduler_pass_locked(now)
 
     def _scheduler_pass_locked(self, now):
-        if not self.gate.enabled or self.waiters_total == 0:
+        if self.waiters_total == 0:
             return self.NO_READY_WORK
-        self.gate.refill(now)
+        self._reap_all()
+        if not self.gate.enabled:
+            self._refresh_soft_reasons(now)   # 守舊：到期要用「最新」最後理由
         self._expire_due(now)
         self._deny_queued_hard_blocks(now)
+        if not self.gate.enabled:
+            return self._fifo_pass_disabled(now)
+        self.gate.refill(now)
         grants = visits = 0
         no_grant_visits: set = set()
         while (self.gate.tokens is not None and self.gate.tokens >= 1.0
@@ -386,6 +378,67 @@ class Governor:
         b = self.state.get(name)
         return max(1, int((b.cfg if b else {}).get("gate_weight", 1)))
 
+    def _fifo_pass_disabled(self, now):
+        """停用閘（l0.1 守舊語意）：逐桶 FIFO 發證，無全局水、無 DRR。
+        仍在等待者機制內——關機遣散∕喚醒∕期限終態與啟用閘同一套。"""
+        grants = 0
+        progressed = True
+        while progressed and self.waiters_total and grants < 64:
+            progressed = False
+            for j in sorted(self.wait_q):
+                q = self.wait_q.get(j)
+                if not q:
+                    continue
+                w = q[0]
+                if now >= w.deadline:
+                    self._expire_waiter(w, now)
+                    progressed = True
+                    continue
+                if self._locally_eligible(j, now):
+                    self._commit_grant(w, now)
+                    grants += 1
+                    progressed = True
+                else:
+                    r = self._soft_reason(j, now)
+                    if r is not None:
+                        w.last_reason, w.last_retry = r
+        return self.NO_READY_WORK
+
+    def _refresh_soft_reasons(self, now):
+        """停用閘：每輪把桶的最新軟性理由蓋到該桶所有等待者。
+
+        l0.1 是每人每 0.02s 輪詢一次拿到最新理由；統一調度後改成
+        桶級一次計算∕全隊套用，語意相同（到期報最後理由）。"""
+        by_bucket: dict = {}
+        for w in self.waiter_map.values():
+            if w.state == "WAITING":
+                by_bucket.setdefault(w.bucket, []).append(w)
+        for name, ws in by_bucket.items():
+            r = self._soft_reason(name, now)
+            if r is not None:
+                for w in ws:
+                    w.last_reason, w.last_retry = r
+
+    def _soft_reason(self, name, now):
+        """頭部等待者的最新軟性理由（硬阻断由 _deny_queued_hard_blocks 處理）。"""
+        b = self.state.get(name)
+        if b is None or self._prechecks(b) is not None:
+            return None
+        if b.tokens < 1.0:
+            rate = float(b.cfg["rate_per_min"]) / 60.0
+            ra = (1.0 - b.tokens) / rate if rate > 0 else 0.5
+            return "rate_exhausted", max(0.001, ra)
+        if b.active >= int(b.cfg["concurrency"]):
+            est = float(self.policy.get("lease_s", 3.0))
+            if b.permits:
+                try:
+                    est = max(0.001, min(p["_deadline"] for p in b.permits.values())
+                              - now)
+                except KeyError:
+                    pass
+            return "no_slot", est
+        return None
+
     def _locally_eligible(self, name, now):
         b = self.state.get(name)
         if b is None:
@@ -399,9 +452,11 @@ class Governor:
         b.last_refill = now
         return b.tokens >= 1.0 and b.active < int(b.cfg["concurrency"])
 
-    def _enqueue(self, b, op, trace_id, deadline):
+    def _enqueue(self, b, op, trace_id, deadline, wait=None):
         self._seq += 1
-        w = Waiter(self._seq, b.name, op, trace_id, deadline, self._now())
+        w = Waiter(self._seq, b.name, op, trace_id, deadline, self._now(),
+                   last_reason=None if wait is None else wait[0],
+                   last_retry=None if wait is None else wait[1])
         self.wait_q.setdefault(b.name, deque()).append(w)
         self.waiter_map[w.seq] = w
         import bisect
@@ -436,10 +491,14 @@ class Governor:
     def _expire_waiter(self, w, now):
         b = self.state.get(w.bucket)
         self._remove_waiter(w, "TIMED_OUT")
-        w.result = self._deny_result(b, "wait_timeout", 0.5,
+        legacy = (not self.gate.enabled) and w.last_reason
+        reason = legacy or "wait_timeout"
+        retry_after = w.last_retry if legacy else 0.5
+        w.result = self._deny_result(b, reason, retry_after,
                                      max(0.0, now - w.arrived))
         self.audit.emit("gate_waiter_timed_out", bucket=w.bucket,
-                        seq=w.seq, waited_s=round(max(0.0, now - w.arrived), 3))
+                        seq=w.seq, reason=reason,
+                        waited_s=round(max(0.0, now - w.arrived), 3))
         self._notify()
         return w.result
 
@@ -524,23 +583,23 @@ class Governor:
                 s = self.gate.seconds_to_next(now)
                 if s > 0:
                     cands.append(now + s)
-            for name in {w.bucket for w in self.waiter_map.values()
-                         if w.state == "WAITING"}:
-                b = self.state.get(name)
-                if b is None:
-                    continue
-                self._rollover(b)
-                burst_b = float(b.cfg["burst"])
-                rate = float(b.cfg["rate_per_min"]) / 60.0
-                if b.tokens < burst_b and rate > 0:
-                    cands.append(now + (1.0 - b.tokens) / rate
-                                 if b.tokens < 1.0 else now)
-                if b.active:
-                    cands.append(min(p["_deadline"] for p in b.permits.values()))
-                if b.open_until is not None:
-                    cands.append(b.open_until)
-                if b.cfg.get("daily") and b.daily_used >= b.cfg["daily"]:
-                    cands.append(now + _seconds_to_midnight())
+        for name in {w.bucket for w in self.waiter_map.values()
+                     if w.state == "WAITING"}:
+            b = self.state.get(name)
+            if b is None:
+                continue
+            self._rollover(b)
+            burst_b = float(b.cfg["burst"])
+            rate = float(b.cfg["rate_per_min"]) / 60.0
+            if b.tokens < burst_b and rate > 0:
+                cands.append(now + (1.0 - b.tokens) / rate
+                             if b.tokens < 1.0 else now)
+            if b.active:
+                cands.append(min(p["_deadline"] for p in b.permits.values()))
+            if b.open_until is not None:
+                cands.append(b.open_until)
+            if b.cfg.get("daily") and b.daily_used >= b.cfg["daily"]:
+                cands.append(now + _seconds_to_midnight())
         future = [c for c in cands if c > now]
         if not future:
             return 0.05                          # 防護性重算（正常不可達）

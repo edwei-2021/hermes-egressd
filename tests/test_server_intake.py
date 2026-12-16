@@ -156,9 +156,13 @@ def test_8_pool_full_rejects_server_overloaded(daemon_factory):
             if r and (r.get("error") or {}).get("code") == "server_overloaded"]
     held = [r for r in results
             if r and (r.get("result") or {}).get("deny", {})
-            .get("reason") == "wait_timeout"]
+            .get("reason") in ("wait_timeout", "rate_exhausted")]
+    # ↑ 停用閘走 l0.1 守舊語意：到期以最後理由（rate_exhausted）拒；
+    #   啟用閘才是 wait_timeout（SPEC §3 表）。本測試要的是「滯留佔池」事實。
     # 池（acq）＝24−8−8＝8：8 個排隊＋至少 2 個即刻 server_overloaded
-    assert len(held) == 8, f"應 8 個排隊，實得 {len(held)}"
+    assert len(held) == 8, (
+        f"應 8 個排隊，實得 {len(held)}；"
+        f"全部回覆：{[( (r or {}).get('error') or {}).get('code') or ((r or {}).get('result') or {}).get('deny', {}).get('reason') or ('permit' if (r or {}).get('result', {}).get('permit') else '?') for r in results]}")
     assert len(over) >= 2, f"池滿應即刻拒，實得 {len(over)}"
     for r in over:
         assert r["error"]["retry_after_s"] == 0.5
