@@ -28,9 +28,9 @@ SERVER_KEYS = {"max_workers", "max_connections", "line_read_timeout_s",
 GATE_TOTAL_DEFAULT, GATE_PER_BUCKET_DEFAULT = 256, 32
 SERVER_DEFAULTS = {False: {"max_workers": 64, "max_connections": 128},
                    True: {"max_workers": 280, "max_connections": 640}}
-SERVER_NUMERIC = {"line_read_timeout_s": (0.1, 30.0),
-                  "max_request_bytes": (1024, 1048576),
-                  "max_response_bytes": (4096, 8388608)}
+SERVER_NUMERIC = {"line_read_timeout_s": (0.1, 30.0)}
+SERVER_INT = {"max_request_bytes": (1024, 1048576),
+              "max_response_bytes": (4096, 8388608)}
 
 
 class PolicyError(Exception):
@@ -102,6 +102,9 @@ def _validate_server(s, gate_enabled, gate_total):
     for k, (lo, hi) in SERVER_NUMERIC.items():
         if k in s:
             _num(s[k], lo, hi, f"server.{k}")
+    for k, (lo, hi) in SERVER_INT.items():
+        if k in s:
+            _int_strict(s[k], lo, hi, f"server.{k}")   # §2：嚴格 int
     return w, c
 
 
