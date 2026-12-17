@@ -25,3 +25,6 @@ version = { attr = "egressd.__version__" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "browser: 真 Chromium 驗收（缺 playwright/websockets/chromium 自動 skip；CI 釘版後單跑一 job）",
+]

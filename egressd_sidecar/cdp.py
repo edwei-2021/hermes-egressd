@@ -1,0 +1,540 @@
+"""CDP 適配器：Chromium `Fetch.requestPaused` → BrowserGate（P5-A2，12-17）。
+
+直接以 raw WebSocket 驅動 CDP（不经 Playwright 包裝）：Playwright 的
+CDPSession 不暴露 flattened 子工作階段，無法做瀏覽器層 autoAttach；PoC
+（12-17，Chromium 160／Playwright 1.66 快取版）實測確證的事實：
+
+* redirect 每一跳都觸發 `Fetch.requestPaused`，`requestId` 形如
+  `interception-job-<job>.<hop>`——天然含跳號，逐跳准入可直接成鍵；
+* `Fetch.failEarlyRequest` 在本版不存在，拒絕一律 `Fetch.failRequest
+  (BlockedByClient)` → 頁面得 `net::ERR_BLOCKED_BY_CLIENT`（真實瀏覽器錯誤，
+  非偽造 429）；
+* 407 挑戰以 `Fetch.authRequired` 送達（每 context 首見一次，之後走瀏覽器
+  認證快取）→ `Fetch.continueWithAuth` 應答 per-context 短效憑證；
+* page 層 `Fetch.enable` **不覆蓋** popup 新 target 的第一發：必須瀏覽器層
+  `Target.setAutoAttach(autoAttach, waitForDebuggerOnStart, flatten)`，
+  attach 後先 `Fetch.enable` 再 `Runtime.runIfWaitingForDebugger`；
+* `--proxy-bypass-list=<-loopback>` 抵銷 Chromium 對 loopback 的預設直連。
+
+本模組只負責「捕獲∕放行∕中止∕結算」的機制；帳務與准入語義全在
+`browser_gate.BrowserGate`＋`ledger.PairingLedger`（SPEC §13 v2）。
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import secrets
+import subprocess
+import time
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Awaitable, Callable
+
+from .ledger import PairingError
+from .proxy import ProxyCredential, SessionRegistry
+
+import websockets
+
+
+class CDPError(RuntimeError):
+    def __init__(self, code, message):
+        super().__init__(f"{code}: {message}")
+        self.code, self.message = code, message
+
+
+class CDPConnection:
+    """raw CDP over WebSocket：id 多工、sessionId 路由、事件分發。"""
+
+    def __init__(self, ws):
+        self._ws = ws
+        self._next_id = 1
+        self._pending: dict[int, asyncio.Future] = {}
+        self._handlers: dict[str, list[Callable]] = {}
+        self._reader: asyncio.Task | None = None
+        self.closed = asyncio.Event()
+
+    @classmethod
+    async def connect(cls, url: str) -> "CDPConnection":
+        ws = await websockets.connect(url, max_size=32 * 1024 * 1024,
+                                      ping_interval=None,
+                                      open_timeout=15,
+                                      close_timeout=5)
+        conn = cls(ws)
+        conn._reader = asyncio.create_task(conn._read_loop())
+        return conn
+
+    def on(self, method: str,
+           handler: Callable[[dict, str | None], Awaitable[None] | None]):
+        self._handlers.setdefault(method, []).append(handler)
+
+    async def send(self, method: str, params: dict | None = None,
+                   session_id: str | None = None, timeout: float = 20.0):
+        mid = self._next_id
+        self._next_id += 1
+        msg: dict = {"id": mid, "method": method}
+        if params:
+            msg["params"] = params
+        if session_id:
+            msg["sessionId"] = session_id
+        fut = asyncio.get_running_loop().create_future()
+        self._pending[mid] = fut
+        await self._ws.send(json.dumps(msg))
+        return await asyncio.wait_for(fut, timeout)
+
+    async def _read_loop(self):
+        try:
+            async for raw in self._ws:
+                msg = json.loads(raw)
+                if "id" in msg and msg["id"] in self._pending:
+                    fut = self._pending.pop(msg["id"])
+                    if msg.get("error"):
+                        e = msg["error"]
+                        fut.set_exception(
+                            CDPError(e.get("code"), e.get("message")))
+                    else:
+                        fut.set_result(msg.get("result"))
+                elif "method" in msg:
+                    for h in self._handlers.get(msg["method"], []):
+                        r = h(msg.get("params", {}), msg.get("sessionId"))
+                        if asyncio.iscoroutine(r):
+                            asyncio.ensure_future(r)
+        except (websockets.ConnectionClosed, Exception):
+            self.closed.set()
+            for fut in self._pending.values():
+                if not fut.done():
+                    fut.set_exception(ConnectionError("CDP 連線中斷"))
+            self._pending.clear()
+
+    async def close(self):
+        with contextlib.suppress(Exception):
+            await self._ws.close()
+        if self._reader:
+            self._reader.cancel()
+
+
+def _browser_ws_url(port: int) -> str:
+    with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/json/version", timeout=10) as r:
+        return json.load(r)["webSocketDebuggerUrl"]
+
+
+@dataclass
+class _Target:
+    session_id: str
+    browser_context_id: str | None
+    target_id: str
+    target_type: str
+
+
+class ManagedBrowser:
+    """受管 Chromium：autoAttach 全覆蓋＋Fetch/Network 每 target 啟用。
+
+    - `new_context(context_id)`：CDP 層獨立 browser context＋註冊短效代理憑證。
+    - 准入：`Fetch.requestPaused` → `gate.on_paused`（key 含 target∕requestId，
+      requestId 自帶 hop）。
+    - 結算：`Network.loadingFinished`（帶 responseReceived 的真實狀態碼）∕
+      `loadingFailed` → `gate.on_finished∕on_failed`。
+    - 拒絕＝`Fetch.failRequest(BlockedByClient)`；已放行者中止用
+      `Network.abort(networkId)`；中止不了→收掉整個 context（fail-closed）。
+    """
+
+    def __init__(self, conn: CDPConnection, browser_proc, gate, registry,
+                 *, log=None, acquire_timeout_s: float = 0.0):
+        self.conn = conn
+        self.proc = browser_proc
+        self.gate = gate
+        self.registry = registry
+        self.log = log or (lambda ev, **f: None)
+        self.acquire_timeout_s = acquire_timeout_s
+        self.contexts: dict[str, str] = {}          # context_id -> bctx id
+        self.bctx_to_context: dict[str, str] = {}
+        self.credentials: dict[str, object] = {}    # context_id -> ProxyCredential
+        self._targets: dict[str, _Target] = {}      # session_id -> _Target
+        self._load_waiters: dict[str, list] = {}
+        # 同一邏輯請求跨 redirect 各跳共用 request id，故中間跳要在下一跳
+        # paused 時結帳——PoC 12-17 實測：中間跳沒有自己的 loadingFinished。
+        self._hop_base: dict[tuple, tuple] = {}     # (session, request id) -> key
+        # (session_id, fetch_request_id) -> key；networkId -> 同 key
+        self._by_request: dict[tuple, tuple] = {}
+        self._by_network: dict[tuple, tuple] = {}
+        self._status: dict[tuple, int] = {}         # key -> 真實 HTTP 狀態
+        self._expire_task: asyncio.Task | None = None
+
+    # ---- 生命週期 ----------------------------------------------------------
+
+    @classmethod
+    async def launch(cls, gate, registry, proxy_port: int,
+                     *, executable: str, headless: bool = True,
+                     extra_args=(), log=None,
+                     acquire_timeout_s: float = 0.0) -> "ManagedBrowser":
+        udd = os.path.mkdtemp(prefix="managed_chrome_") \
+            if hasattr(os, "mkdtemp") else _mkdtemp()
+        args = [executable,
+                f"--user-data-dir={udd}",
+                f"--remote-debugging-port=0",
+                f"--proxy-server=http://127.0.0.1:{proxy_port}",
+                "--proxy-bypass-list=<-loopback>",
+                "--disable-background-networking",
+                "--disable-features=OptimizationHints,NetworkTimeServiceQuerying",
+                "--no-first-run", "--no-default-browser-check", "--no-sandbox",
+                "--disable-dev-shm-usage", "--disable-popup-blocking"]
+        if headless:
+            args.insert(1, "--headless=new")
+        args.extend(extra_args)
+        proc = subprocess.Popen(args, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+        # port：輪詢 user-data-dir/DevToolsActivePort（第 1 行=port）
+        tap = os.path.join(udd, "DevToolsActivePort")
+        deadline = time.monotonic() + 30
+        port = None
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError(f"chromium 啟動即退出 rc={proc.returncode}")
+            if os.path.exists(tap):
+                try:
+                    first = open(tap).readline().strip()
+                    if first:
+                        port = int(first)
+                        break
+                except (ValueError, OSError):
+                    pass
+            time.sleep(0.05)
+        if port is None:
+            proc.kill()
+            raise RuntimeError("讀不到 DevToolsActivePort")
+        conn = await CDPConnection.connect(_browser_ws_url(port))
+        mb = cls(conn, proc, gate, registry, log=log,
+                 acquire_timeout_s=acquire_timeout_s)
+        await conn.send("Target.setAutoAttach", {
+            "autoAttach": True, "waitForDebuggerOnStart": True,
+            "flatten": True})
+        conn.on("Target.attachedToTarget", mb._on_attached)
+        conn.on("Target.detachedFromTarget", mb._on_detached)
+        conn.on("Page.loadEventFired", mb._on_load)
+        conn.on("Page.navigateFailed", mb._on_load)
+        conn.on("Fetch.requestPaused", mb._on_paused)
+        conn.on("Fetch.authRequired", mb._on_auth)
+        conn.on("Network.responseReceived", mb._on_response)
+        conn.on("Network.loadingFinished", mb._on_finished)
+        conn.on("Network.loadingFailed", mb._on_failed)
+        mb._expire_task = asyncio.create_task(mb._expire_loop())
+        return mb
+
+    async def close(self):
+        if self._expire_task:
+            self._expire_task.cancel()
+        await self.conn.close()
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+
+    # ---- context∕page ------------------------------------------------------
+
+    async def new_context(self, context_id: str) -> str:
+        if context_id in self.contexts:
+            raise ValueError(f"context 重複 {context_id}")
+        res = await self.conn.send("Target.createBrowserContext",
+                                   {"disposeOnDetach": False})
+        bctx = res["browserContextId"]
+        self.contexts[context_id] = bctx
+        self.bctx_to_context[bctx] = context_id
+        self.credentials[context_id] = self.registry.create(context_id)
+        return bctx
+
+    async def new_page(self, context_id: str, url: str = "about:blank"):
+        return await self.conn.send("Target.createTarget", {
+            "url": url, "browserContextId": self.contexts[context_id],
+            "newWindow": True})
+
+    async def navigate(self, target_id: str, url: str, *,
+                       timeout: float = 15.0):
+        """Page.navigate 並等 load∕錯誤；傳回導航結果（含 errorText）。"""
+        sid = self._session_of_target(target_id)
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        self._load_waiters.setdefault(target_id, []).append(fut)
+        await self.conn.send("Page.enable", {}, session_id=sid)
+        res = await self.conn.send("Page.navigate", {"url": url},
+                                   session_id=sid)
+        if res.get("errorText"):
+            self._pop_waiter(target_id, fut)
+            return res
+        try:
+            await asyncio.wait_for(fut, timeout)
+        except asyncio.TimeoutError:
+            self._pop_waiter(target_id, fut)
+            if res.get("errorText") is None:
+                res = dict(res, errorText="wait_timeout")
+        return res
+
+    def _pop_waiter(self, target_id, fut):
+        ws = self._load_waiters.get(target_id, [])
+        if fut in ws:
+            ws.remove(fut)
+
+    async def _on_load(self, params, sid):
+        t = self._targets.get(sid)
+        if t is None:
+            return
+        for fut in list(self._load_waiters.get(t.target_id, [])):
+            if not fut.done():
+                fut.set_result(True)
+            self._pop_waiter(t.target_id, fut)
+
+    async def navigate_expect_error(self, target_id: str, url: str,
+                                    timeout: float = 15.0):
+        return await self.navigate(target_id, url, timeout=timeout)
+
+    def _session_of_target(self, target_id: str) -> str:
+        for sid, t in self._targets.items():
+            if t.target_id == target_id:
+                return sid
+        raise KeyError(f"target 未 attach: {target_id}")
+
+    # ---- CDP 事件 ----------------------------------------------------------
+
+    async def _on_attached(self, params, _sid):
+        ti = params["targetInfo"]
+        sid = params["sessionId"]
+        self._targets[sid] = _Target(
+            session_id=sid,
+            browser_context_id=ti.get("browserContextId"),
+            target_id=ti["targetId"],
+            target_type=ti.get("type", "other"))
+        # 所有受管類型一律先開 Fetch＋Network，再放行——包含 service_worker∕
+        # shared_worker：任何能發網路的 target 都不得繞過受管面。
+        try:
+            await self.conn.send("Fetch.enable", {
+                "patterns": [{"urlPattern": "*"}],
+                "handleAuthRequests": True}, session_id=sid)
+            await self.conn.send("Network.enable", {}, session_id=sid)
+        finally:
+            # 無論 enable 成敗都要 resume，否則 target 永遠卡在等 debugger；
+            # 若 Fetch 啟用失敗，網路請求將因 407 無人應答而自然餓死（fail-closed）。
+            with contextlib.suppress(Exception):
+                await self.conn.send("Runtime.runIfWaitingForDebugger",
+                                     {}, session_id=sid)
+
+    async def _on_detached(self, params, _sid):
+        sid = params.get("sessionId")
+        t = self._targets.pop(sid, None)
+        if t is not None:
+            for k in [k for k, v in self._by_request.items() if v[0] == sid]:
+                key = self._by_request.pop(k)
+                # target 中途消失：已領證的視為失敗結算，退預算由 gate 處理。
+                with contextlib.suppress(Exception):
+                    await self.gate.on_failed(key, "target_detached")
+            for k in [k for k in list(self._status) if k[0] == sid]:
+                self._status.pop(k, None)
+
+    def _context_of_session(self, sid: str) -> str:
+        t = self._targets.get(sid)
+        if t and t.browser_context_id in self.bctx_to_context:
+            return self.bctx_to_context[t.browser_context_id]
+        return "UNMANAGED"
+
+    async def _on_paused(self, params, sid):
+        key = (sid, params["requestId"])
+        self._by_request[(sid, params["requestId"])] = key
+        netid = params.get("networkId")
+        if netid:
+            self._by_network[(sid, netid)] = key
+        base = params.get("request", {}).get("requestId") or netid or \
+            params["requestId"]
+        # redirect 中間跳：同一邏輯請求（同 request id）再見上一跳的 paused →
+        # 上一跳其實已被 302 取代、永遠等不到自己的 loadingFinished。以其
+        # responseReceived 狀態（多為 302）結帳，帳務才不會掛 in_flight。
+        prev = self._hop_base.get((sid, base))
+        if prev is not None and prev != key:
+            st = self._status.pop(prev, None)
+            self._by_network.pop((sid, base), None)
+            if st is not None:
+                await self.gate.on_finished(prev, st)
+            else:
+                await self.gate.on_failed(prev, "redirected_no_status")
+        self._hop_base[(sid, base)] = key
+        req = _CdpPaused(self, sid, params)
+        try:
+            await self.gate.on_paused(req, timeout_s=self.acquire_timeout_s)
+        except Exception as exc:
+            # gate 已把帳收口（abort＋settle error）後再拋的 PairingError
+            # （如 lease_expired_before_continue）不得讓事件任務裸掛。
+            self.log("ANOMALY", reason="on_paused", key=str(key)[:80],
+                     err=str(exc)[:120])
+            self._hop_base.pop((sid, base), None)
+
+    def _resolve_key(self, sid, rid):
+        key = self._by_network.get((sid, rid))
+        if key:
+            return key
+        base = rid.rsplit(".", 1)[0] if "." in rid else rid
+        return self._hop_base.get((sid, base))
+
+    async def _on_auth(self, params, sid):
+        context_id = self._context_of_session(sid)
+        cred = self.credentials.get(context_id)
+        if cred is None:
+            self.log("ANOMALY", reason="auth_for_unmanaged_context",
+                     session=sid)
+            await self.conn.send("Fetch.continueWithAuth", {
+                "requestId": params["requestId"],
+                "authChallengeResponse": {"response": "CancelAuth"}},
+                session_id=sid)
+            return
+        await self.conn.send("Fetch.continueWithAuth", {
+            "requestId": params["requestId"],
+            "authChallengeResponse": {
+                "response": "ProvideCredentials",
+                "username": cred.username, "password": cred.password}},
+            session_id=sid)
+
+    async def _on_response(self, params, sid):
+        info = params.get("response", {})
+        status = info.get("status")
+        key = self._resolve_key(sid, params["requestId"])
+        if status is not None and key is not None:
+            self._status[key] = status
+        # 407 由 _on_auth 處理；這裡只記真實目的站狀態。
+
+    async def _settle_safe(self, coro, key, what):
+        """結算競態（expire 已收口→settlement_in_progress）抑制＋記錄。"""
+        try:
+            await coro
+        except PairingError as exc:
+            self.log("ANOMALY", reason=f"settle_{what}", key=str(key)[:80],
+                     err=str(exc)[:80])
+
+    async def _on_finished(self, params, sid):
+        key = self._resolve_key(sid, params["requestId"])
+        if key is None:
+            return
+        status = self._status.pop(key, None)
+        self._by_network.pop((sid, params["requestId"]), None)
+        self._by_request.pop(key, None)
+        base = params["requestId"].rsplit(".", 1)[0]
+        if self._hop_base.get((sid, base)) == key:
+            self._hop_base.pop((sid, base), None)
+        if status is None:
+            await self._settle_safe(
+                self.gate.on_failed(key, "no_response_status"), key, "failed")
+        else:
+            await self._settle_safe(
+                self.gate.on_finished(key, status), key, "finished")
+
+    async def _on_failed(self, params, sid):
+        key = self._resolve_key(sid, params["requestId"])
+        if key is None:
+            return
+        self._by_network.pop((sid, params["requestId"]), None)
+        self._by_request.pop(key, None)
+        base = params["requestId"].rsplit(".", 1)[0]
+        if self._hop_base.get((sid, base)) == key:
+            self._hop_base.pop((sid, base), None)
+        await self._settle_safe(
+            self.gate.on_failed(
+                key, params.get("errorText") or "network_failed"),
+            key, "failed")
+
+    # ---- lease 逾期 ∕ 中止 --------------------------------------------------
+
+    async def _expire_loop(self):
+        while True:
+            await asyncio.sleep(0.25)
+            try:
+                await self._expire_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:                      # 巡邏不死
+                self.log("ANOMALY", reason="expire_loop", err=str(exc)[:120])
+
+    async def _expire_once(self):
+        async def abort(key):
+            sid = key[0]
+            # 契約（ledger.expire docstring）：abort 只處理瀏覽器 I/O，
+            # 結帳由 expire 自己完成——abort 內不得 settle/pop entry。
+            net = None
+            for (s, nid), k in list(self._by_network.items()):
+                if k == key:
+                    net = (s, nid)
+                    break
+            if net is None:
+                return  # 已不在受管進行中集合：由 ledger 判定
+            with contextlib.suppress(Exception):
+                await self.conn.send("Network.abort",
+                                     {"requestId": net[1]}, session_id=net[0])
+            await asyncio.sleep(0.3)
+            if net in self._by_network:
+                # 中止無效 → 收掉該 context（SPEC：中止不了就關 context）
+                t = self._targets.get(sid)
+                if t and t.browser_context_id:
+                    await self.close_context(
+                        self.bctx_to_context.get(t.browser_context_id, ""),
+                        reason="abort_failed")
+        try:
+            n = await self.gate.ledger.expire(abort)
+        except PairingError as exc:
+            # 並發競態：中止觸發的 loadingFailed 搶在 expire 之前走事件
+            # 路徑結帳（complete(error) 已做、帳已收口）。逾期仍算結算。
+            if str(exc) == "unknown_request":
+                self.log("lease_expired", count=1, note="settled_by_event")
+                return
+            raise
+        if n:
+            self.log("lease_expired", count=n)
+
+    async def close_context(self, context_id: str, *, reason: str = ""):
+        bctx = self.contexts.pop(context_id, None)
+        if bctx is None:
+            return
+        self.bctx_to_context.pop(bctx, None)
+        cred = self.credentials.pop(context_id, None)
+        if cred is not None:
+            self.registry.revoke(cred)
+        # 清掉該 context 所有 session 的追蹤表（ledger entry 留給
+        # expire/事件路徑結帳，這裡不碰帳）。
+        sids = {s for s, t in self._targets.items()
+                if self.bctx_to_context.get(t.browser_context_id)
+                == context_id}
+        for s in sids:
+            self._targets.pop(s, None)
+        for table in (self._by_network, self._by_request, self._hop_base):
+            for (s, rid) in [k for k in table if k[0] in sids]:
+                table.pop((s, rid), None)
+        self.log("context_closed", context=context_id, reason=reason)
+        with contextlib.suppress(Exception):
+            await self.conn.send("Target.disposeBrowserContext",
+                                 {"browserContextId": bctx})
+
+
+class _CdpPaused:
+    """browser_gate.PausedRequest 協定的 CDP 實作。"""
+
+    def __init__(self, mb: ManagedBrowser, sid: str, ev: dict):
+        self._mb, self._sid, self._ev = mb, sid, ev
+        self.key = (sid, ev["requestId"])
+        self.context_id = mb._context_of_session(sid)
+        self.url = ev["request"]["url"]
+        self.method = ev["request"]["method"]
+        self._settled_pending = False
+
+    async def continue_request(self):
+        await self._mb.conn.send("Fetch.continueRequest",
+                                 {"requestId": self._ev["requestId"]},
+                                 session_id=self._sid)
+
+    async def abort_request(self):
+        # Chromium 160 實測無 failEarlyRequest；failRequest 為正字。
+        await self._mb.conn.send("Fetch.failRequest",
+                                 {"requestId": self._ev["requestId"],
+                                  "errorReason": "BlockedByClient"},
+                                 session_id=self._sid)
+
+
+def _mkdtemp():
+    import tempfile
+    return tempfile.mkdtemp(prefix="managed_chrome_")
