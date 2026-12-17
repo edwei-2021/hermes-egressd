@@ -164,6 +164,9 @@ class Daemon:
 
     # ---------- 派工 ----------
     def _dispatch(self, conn, line: bytes):
+        # 逐幀重計行時限（提案 §2:55「resets for each subsequent frame」）：
+        # 派工即代表該幀已完整送達，長管線串行處裡不得被「首行逾時」誤殺。
+        conn.frame_deadline = time.monotonic() + self.line_to
         rid = None
         try:
             obj = json.loads(line, parse_constant=_reject_json_constant)
@@ -429,17 +432,34 @@ class Daemon:
                         self._pump_write(conn)
                     elif ev & selectors.EVENT_READ:
                         self._pump_read(conn)
-                # 狀態同步：回應佇列非空的連線改掛 WRITE
+                # 狀態同步：回應佇列非空的連線改掛 WRITE；
+                # R2（提案 §7）：每連線至多一枚在途 RPC——in-flight 期間
+                # 暫停讀取（unregister），避免「讀取持續累積＋後續幀
+                # 誤判」與空轉；回應寫完 inflight 轉假後自然回掛 READ。
                 for conn in list(self._conns.values()):
                     if conn.done:
                         continue
                     with self._lock:
                         has_out = bool(conn.out)
-                    want = selectors.EVENT_WRITE if has_out \
-                        else selectors.EVENT_READ
-                    cur = self._sel.get_key(conn.sock)
-                    if cur is not None and cur.events != want:
-                        self._sel.modify(conn.sock, want, data=conn)
+                    want = (selectors.EVENT_WRITE if has_out
+                            else (0 if conn.inflight
+                                  else selectors.EVENT_READ))
+                    try:
+                        cur = self._sel.get_key(conn.sock)
+                    except KeyError:
+                        cur = None   # 已被 unregister（R2 暫停讀取）
+                    if cur is None:
+                        if want:
+                            try:
+                                self._sel.register(conn.sock, want,
+                                                   data=conn)
+                            except Exception:
+                                pass
+                    elif cur.events != want:
+                        if want:
+                            self._sel.modify(conn.sock, want, data=conn)
+                        else:
+                            self._sel.unregister(conn.sock)
         finally:
             if self.exit_code == 0:
                 self.exit_code = 0
@@ -473,16 +493,38 @@ class Daemon:
             return
         conn.buf += chunk
         conn.frame_deadline = time.monotonic() + self.line_to
-        if len(conn.buf) > self.max_req:
+        nl = conn.buf.find(b"\n")
+        if nl >= 0:
+            # R2（提案 §7）：max_request_bytes 管「單一幀（含換行）」，
+            # 不是緩衝區多幀總和——舊寫法把管線堆疊的合法小幀誤當
+            # 一個超大幀，回 bad_request 斷線（契約錯誤）。
+            if nl + 1 > self.max_req:
+                conn.inflight = True
+                self._respond(conn, _err_line(None, "DENY_POLICY",
+                                              "bad_request",
+                                              "請求超過位元組上限"))
+                conn.close_after = True
+                return
+            if not conn.inflight:
+                line, _, conn.buf = conn.buf.partition(b"\n")
+                self._dispatch(conn, line)
+        elif len(conn.buf) > self.max_req:
+            # 尚無換行且已超過單幀上限：首幀永遠裝不下 → 協定錯誤斷線
             conn.inflight = True
             self._respond(conn, _err_line(None, "DENY_POLICY",
                                           "bad_request",
                                           "請求超過位元組上限"))
             conn.close_after = True
             return
-        if b"\n" in conn.buf and not conn.inflight:
-            line, _, conn.buf = conn.buf.partition(b"\n")
-            self._dispatch(conn, line)
+        if len(conn.buf) > self.max_req + 65536:
+            # 有界尾緩衝（不變式⑤）：對端在響應未回前狂堆小幀＝濫用，
+            # 上限＝單幀上限＋一個 recv 塊；超出即協定錯誤收線。
+            conn.inflight = True
+            self._respond(conn, _err_line(None, "DENY_POLICY",
+                                          "bad_request",
+                                          "連線緩衝超過上限"))
+            conn.close_after = True
+            return
 
     def _pump_write(self, conn):
         with self._lock:
