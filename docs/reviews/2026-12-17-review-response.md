@@ -63,10 +63,10 @@
 | 檢查 | 結果 |
 |---|---|
 | `tests/test_review_runtime_boundaries.py`（原檔一字未動） | **3 passed**（紅基線 2F/1P → 全綠） |
-| `tests/test_r1_capacity.py` + `tests/test_r2_pipeline.py`（真 AF_UNIX） | 6 passed（R1 重跑两次 9.59s/9.09s 穩定） |
+| `tests/test_r1_capacity.py` + `tests/test_r2_pipeline.py`（真 AF_UNIX） | 6 passed（R1 重跑兩回 9.59s/9.09s 穩定） |
 | 真 socket 偽隨機（強化後） | 2 passed |
 | 全量 `pytest tests/ -q`（Python 3.14.7） | **254 passed, 3 subtests passed**，daemon 殘留 0 |
-| CI 3.11/3.13 | 見下方追記（本檔提交後以 check-runs 終態為準） |
+| CI 3.11/3.13 | **終態綠**：`10c37e9`（含全部修復的最終樹）`test (3.11)`＋`test (3.13)` 雙 job completed/success。中途 `ff83ebd` 曾因「隨機配對覆蓋」在 CI 排程下紅（seed 0xD2a7 零配對）→ 改採覆核指定的另一解法：隨機動作前注入確定性配對（`10c37e9`），本地雙種子綠＋CI 綠 |
 
 「implementation complete」標籤在 R1/R2 修復＋focused/full 綠之後回復
 成立；`consolidated_h1` 原件 E2/§8 紅案的既有侷限繼續在驗收報告可見。
