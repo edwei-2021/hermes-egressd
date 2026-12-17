@@ -19,6 +19,21 @@ import yaml
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+# 本輪測試拉起的所有 daemon proc（跨實例、跨代）：session 結束單點肅清
+_LAUNCHED: list = []
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _reap_all_daemons():
+    yield
+    for pr in _LAUNCHED:
+        if pr.poll() is None:
+            pr.kill()
+            try:
+                pr.wait(timeout=5)
+            except Exception:
+                pass
+
 
 def base_policy(buckets=None, breaker=None, domains=None, **top):
     p = {
@@ -61,12 +76,25 @@ class DaemonCtl:
         env = dict(os.environ, PYTHONPATH=REPO)
         self.proc = subprocess.Popen(args, cwd=REPO, env=env,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        # 全域登記：session 結束一律肅清（12-17 教訓：reopen/崩潰系測試跑完
+        # 殘留近百個 daemon，各佔 ~30MB RSS；單點收尾涵蓋所有測試檔案）
+        _LAUNCHED.append(self.proc)
         if not self._wait():
             err = self.proc.stderr.read().decode(errors="replace")
             raise DaemonDied(self.proc.returncode, err)
 
     def reopen(self, seed=None):
         """以同一 socket/policy/audit/state 路徑再起一個 daemon（重啟語意）。"""
+        # 再起前肅清「同一 state-dir」仍活的舊代（崩潰/優雅路徑沒關乾淨的
+        # 在這裡收口；不碰其他測試的併存 daemon）
+        for pr in _LAUNCHED:
+            if pr.poll() is None and any(
+                    str(self.state_dir) in str(a) for a in pr.args):
+                pr.kill()
+                try:
+                    pr.wait(timeout=5)
+                except Exception:
+                    pass
         with open(self.policy_file, encoding="utf-8") as f:
             text = f.read()
         return DaemonCtl(self._tmp, policy_text=text,
