@@ -149,5 +149,28 @@ class ReviewRegressions(unittest.TestCase):
                          "global_rate_exhausted")
 
 
+    def test_disable_cancels_waiters(self):
+        p = policy()
+        g = self.governor(p)
+        with g.cond:
+            waiter = g._enqueue(g.state["a"], "get", "waiting", g._now() + 60)
+        p.pop("egress_gate")
+        self.write(p)
+        g.reload_if_changed(force_audit=True)
+        self.assertEqual(waiter.result["deny"]["reason"], "gate_disabled")
+        self.assertEqual(waiter.result["deny"]["retry_after_s"], 0.5)
+        self.assertEqual(g.waiters_total, 0)
+
+    def test_failed_snapshot_never_returns_success(self):
+        g = self.governor(policy())
+
+        def fail(_gov):
+            raise OSError("injected final snapshot failure")
+
+        g.store.final_snapshot = fail
+        with self.assertRaises(StateError):
+            g.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main()

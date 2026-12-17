@@ -91,13 +91,19 @@ def main(argv=None):
     try:
         code = daemon.serve()    # 優雅關機：排空 0／排空逾時 4
     except KeyboardInterrupt:
-        pass
+        code = 4  # interrupted without a completed final snapshot
     finally:
         for p in (a.socket, admin_path):
             try:
                 os.unlink(p)
             except OSError:
                 pass
+        if code != 4:
+            audit.close()
+    if code == 4:
+        # ThreadPoolExecutor's interpreter exit hook waits for blocked workers.
+        # The bounded failed-drain path must terminate with a nonzero status.
+        os._exit(4)
     return code
 
 

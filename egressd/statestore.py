@@ -240,6 +240,8 @@ class StateStore:
             # 差永不抵消→reload 後補水凍結（kit legacy 抓到）。
             g.last_refill = gov._now()
         gov._install_effective_policy(effective)
+        if action == "disable":
+            gov._cancel_gate_disabled_waiters()
         self.clear_intent()
         gov.audit.emit({"enable": "gate_enabled", "reload": "gate_reloaded",
                         "disable": "gate_disabled"}[action],
@@ -669,10 +671,16 @@ class StateStore:
             b.counters["errors"] += 1
 
     def close(self):
+        failure = None
         try:
             if self._j is not None:
                 self._j.close()
                 self._j = None
+        except OSError as e:
+            failure = e
+        try:
             self._lockf.close()
-        except OSError:
-            pass
+        except OSError as e:
+            failure = failure or e
+        if failure is not None:
+            raise StateError("io", f"state store close failed: {failure}") from failure

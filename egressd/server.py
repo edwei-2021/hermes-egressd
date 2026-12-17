@@ -72,11 +72,17 @@ class Daemon:
     """egressd 服務面（l0.2）。serve() 常駐於主執行緒，回傳程序出口碼。"""
 
     def __init__(self, governor, data_path, admin_path, *,
-                 mode_data=0o660, mode_admin=0o600, backlog=128,
-                 drain_s=5.0):
+                 mode_data=0o660, mode_admin=0o600, backlog=None,
+                 drain_s=2.0):
         self.g = governor
         cfg = governor.policy.get("server") or {}
         self.max_conn = int(cfg.get("max_connections", 128))
+        if backlog is None:
+            # 不拿 socket.SOMAXCONN 常數封頂：該常數是編譯期標頭值，WSL 上
+            # 只有 128（實測），會把 640 連線的 listen 隊列壓回 128 → 突發
+            # idle 連線 connect 得到 EAGAIN（kit G07 抓到）。listen() 的真實
+            # 上限由核心依 net.core.somaxconn 自行夾取，直接給 max_conn。
+            backlog = self.max_conn
         self.max_req = int(cfg.get("max_request_bytes", 65536))
         self.max_resp = int(cfg.get("max_response_bytes", 1048576))
         self.line_to = float(cfg.get("line_read_timeout_s", 5.0))
@@ -125,6 +131,10 @@ class Daemon:
         self._n_inflight = 0
         self._stop_listening = False
         self._shutdown_requested = False
+        self._shutdown_begun = False
+        self._shutdown_finished = False
+        self._shutdown_conn = None
+        self._shutdown_rid = None
         self._drain_deadline = None
         self.exit_code = 0
 
@@ -196,6 +206,29 @@ class Daemon:
         sem = self._sems[self._pool_of(method)]
         try:
             try:
+                if method == "shutdown":
+                    with self._lock:
+                        if self._shutdown_requested:
+                            duplicate = True
+                        else:
+                            duplicate = False
+                            self._shutdown_requested = True
+                            self._shutdown_conn = conn
+                            self._shutdown_rid = rid
+                    if duplicate:
+                        self._respond(conn, _err_line(
+                            rid, "RETRY_AFTER", "daemon_shutdown",
+                            "shutdown already in progress", 0.5), counts=True)
+                        return
+                    try:
+                        os.write(self._wake_w, b"\x01")
+                    except OSError:
+                        pass
+                    self.g.begin_shutdown()
+                    self._shutdown_begun = True
+                    # The selector owns the drain, snapshot, and final reply.
+                    # Keep this request counted until that reply is queued.
+                    return
                 result = self._call(method, params)
                 line = _ok_line(rid, result)
             except RpcError as e:
@@ -211,6 +244,10 @@ class Daemon:
                     pass
                 os._exit(3)
             except Exception as e:              # 抵箍 → 協定層錯誤，不假成功
+                if method == "shutdown" and self._shutdown_requested:
+                    self.g.audit.emit("state_snapshot_failed", code="io",
+                                      detail=f"shutdown setup failed: {e}")
+                    os._exit(3)
                 line = _err_line(rid, "BLOCKED", "internal",
                                  f"{type(e).__name__}: {e}")
             if len(line) > self.max_resp:
@@ -270,45 +307,83 @@ class Daemon:
             pass
 
     def _register(self, ls, face):
-        try:
-            csock, addr = ls.accept()
-        except (BlockingIOError, PermissionError):
-            return
-        except OSError:
-            return
-        fd = csock.fileno()
-        if fd is None or len(self._conns) >= self.max_conn:
-            # 超線：尽力回一行 server_overloaded 再關（提案 §3）
+        # Drain a burst of pending connects rather than accepting only one
+        # per selector iteration. Bound each batch to preserve event fairness.
+        for _ in range(min(128, self.max_conn)):
             try:
-                csock.settimeout(0.2)
-                csock.sendall(_err_line(None, "RETRY_AFTER",
-                                        "server_overloaded",
-                                        "連線數已達上限", 0.5))
-            except OSError:
-                pass
+                csock, addr = ls.accept()
+            except (BlockingIOError, PermissionError, OSError):
+                return
+            fd = csock.fileno()
+            if fd is None or len(self._conns) >= self.max_conn:
+                try:
+                    csock.settimeout(0.2)
+                    csock.sendall(_err_line(None, "RETRY_AFTER",
+                                            "server_overloaded",
+                                            "連線數已達上限", 0.5))
+                except OSError:
+                    pass
+                try:
+                    csock.close()
+                except OSError:
+                    pass
+                self.g.audit.emit("conn_overflow", max=self.max_conn)
+                continue
+            csock.setblocking(False)
+            conn = _Conn(csock, addr, face)
+            conn.frame_deadline = time.monotonic() + self.line_to
+            self._conns[fd] = conn
+            self._sel.register(csock, selectors.EVENT_READ, data=conn)
+
+    def _start_shutdown_drain(self, now):
+        self._stop_listening = True
+        self._drain_deadline = now + self.drain_s
+        for ls in self._listeners:
             try:
-                csock.close()
-            except OSError:
+                self._sel.unregister(ls)
+            except (KeyError, ValueError):
                 pass
-            self.g.audit.emit("conn_overflow", max=self.max_conn)
-            return
-        csock.setblocking(False)
-        conn = _Conn(csock, addr, face)
-        conn.frame_deadline = time.monotonic() + self.line_to
-        self._conns[fd] = conn
-        self._sel.register(csock, selectors.EVENT_READ, data=conn)
+            ls.close()
+
+    def _other_work_drained(self):
+        control = self._shutdown_conn
+        with self._lock:
+            if self._n_inflight != 1:
+                return False
+            return all(c is control or (not c.inflight and not c.out)
+                       for c in self._conns.values())
 
     def serve(self):
         sel = self._sel
         try:
             while True:
                 now = time.monotonic()
-                if self._stop_listening and not self._conns and \
-                        self._n_inflight == 0:
+                if self._shutdown_requested and not self._stop_listening:
+                    self._start_shutdown_drain(now)
+                if (self._shutdown_finished and self._stop_listening
+                        and not self._conns and self._n_inflight == 0):
                     return self.exit_code
                 if self._drain_deadline is not None and \
                         now > self._drain_deadline:
-                    self.exit_code = 4        # 排空逾時（提案 §9）
+                    self.exit_code = 4
+                    return self.exit_code
+                if (self._stop_listening and self._shutdown_begun
+                        and not self._shutdown_finished
+                        and self._other_work_drained()):
+                    try:
+                        self.g.finish_shutdown()
+                    except (StateError, OSError):
+                        self.exit_code = 3
+                        return self.exit_code
+                    self._shutdown_finished = True
+                    control = self._shutdown_conn
+                    if control is not None:
+                        control.close_after = True
+                        self._respond(control, _ok_line(
+                            self._shutdown_rid,
+                            {"ok": True, "version": __version__}), counts=True)
+                if self._stop_listening and not self._conns and \
+                        self._n_inflight == 0:
                     return self.exit_code
                 for ls, face in list(self._listeners.items()):
                     if not self._stop_listening:
@@ -432,13 +507,3 @@ class Daemon:
                 if b"\n" in conn.buf:
                     line, _, conn.buf = conn.buf.partition(b"\n")
                     self._dispatch(conn, line)  # 管線：接續派工下一幀
-            if self._shutdown_requested and self._n_inflight == 0 and \
-                    not self._stop_listening:
-                # 回應已落地：收聽、改排空（優雅關機順序）
-                for ls in self._listeners:
-                    try:
-                        self._sel.unregister(ls)
-                    except Exception:
-                        pass
-                self._stop_listening = True
-                self._drain_deadline = time.monotonic() + self.drain_s

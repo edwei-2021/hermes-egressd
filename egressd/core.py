@@ -231,6 +231,25 @@ class Governor:
                         generation=b.generation)
         self._notify()
 
+    def _cancel_gate_disabled_waiters(self):
+        """Cancel only surviving queues after a durable disable GEP.
+
+        自備持鎖（RLock 可重入）：transition() 的啟動／直接呼叫路徑
+        可能未持鎖，_notify 需持有條件鎖（引擎 A 同根教訓）。
+        """
+        with self._lock:
+            now = self._now()
+            for w in list(self.waiter_map.values()):
+                if w.state != "WAITING" or w.bucket not in self.state:
+                    continue
+                b = self.state[w.bucket]
+                self._remove_waiter(w, "CANCELLED")
+                w.result = self._deny_result(b, "gate_disabled", 0.5,
+                                             max(0.0, now - w.arrived))
+                self.audit.emit("gate_waiter_cancelled", bucket=w.bucket,
+                                seq=w.seq, reason="gate_disabled")
+            self._notify()
+
     def _resolve_bucket(self, name):
         """名字→桶：現行世代優先，否則該名最新退役世代（late 結案∕重放）。"""
         b = self.state.get(name)
@@ -1155,8 +1174,11 @@ class Governor:
                 "uptime_s": round(time.time() - self.started_at, 1),
                 "buckets": sorted(self.state), "policy_hash": self.policy_hash}
 
-    def shutdown(self):
+    def begin_shutdown(self):
+        """Stop admission and cancel waiters; the server drains before snapshot."""
         with self.cond:
+            if self._draining:
+                return
             self._draining = True
             # 優雅關機遣散：等待者一律 daemon_shutdown（RETRY_AFTER 0.5）
             for w in list(self.waiter_map.values()):
@@ -1171,11 +1193,22 @@ class Governor:
                                 retry_after_s=0.5, waited_s=round(waited, 3))
             self.cond.notify_all()
         self._reaper_stop.set()
-        # H0-02：優雅關機＝落完整快照＋截日誌 → 重啟零重放
+
+    def finish_shutdown(self):
+        """Only call after all other in-flight handlers and writes have drained."""
         try:
             with self._lock:
                 self.store.final_snapshot(self)
-        except StateError as e:
+                self.store.close()
+        except (StateError, OSError) as e:
+            if isinstance(e, OSError):
+                e = StateError("io", f"final snapshot failed: {e}")
             self.audit.emit("state_snapshot_failed", code=e.code,
                             detail=e.message)
+            raise e
         self.audit.emit("shutdown")
+
+    def shutdown(self):
+        """Direct-call compatibility; daemon uses separate begin/finish phases."""
+        self.begin_shutdown()
+        self.finish_shutdown()
