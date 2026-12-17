@@ -1,6 +1,6 @@
 # L0 出口層規格 — hermes-egressd
 
-版本：v0.4（2026-12-16）｜實作對應：`egressd/` 0.1.0（代碼基線 `be94c23`；**H1-05 全域閘契約已發布（§6.7）、實作進行中**——進度見 `docs/IMPLEMENT-h1-05.md`）｜測試：`tests/`（repo 92 案全綠；`interface_version` 升 `l0.2` 隨 H1-05 實作生效，本輪先公布契約）
+版本：v0.4（2026-12-16；狀態更新 2026-12-17）｜實作對應：`egressd/` 0.1.0（代碼基線 `be94c23`；**H1-05 全域閘契約已發布（§6.7）、實作完成**——驗收見 `docs/reviews/2026-12-17-h1-05-final-green.md`、進度板 `docs/IMPLEMENT-h1-05.md`）｜測試：`tests/`（repo 全量綠；`interface_version`=`l0.2` 已生效）
 > v0.4＝H1-05（全域出口閘＋DRR 公平仲裁）：採納外部整合提案為契約正典（`docs/reviews/2026-12-16-h1-05-consolidated-external-proposal.md`＋採納紀錄），新增 §6.7、§4.9、政策 `egress_gate`/`server` 段、退出碼 4、客戶端 `EgressAcquireUncertain`。設計与審查脈絡：`docs/DESIGN-global-gate.md` v5。
 > v0.2 為外部審查修訂輪：H0-01（過期探測隔離 probe_stale）、H0-03（逐跳領證、bucket 綁定域名冊、domains 唯讀方法）、H1-01（政策驗證邊界對齊）、H1-02（到頂 give_up、protected 一律 null）、H1-03（資料面/管理面雙 socket 分權）、H1-04（歸證失敗不靜默）。回滾點：tag `pre-review-fixes`。
 > v0.3 補上 H0-02（Ed 准，A 案）：治理狀態持久化——日誌＋快照、單寫鎖、fail-closed（§6.6）。設計依據：`docs/DESIGN-state-persistence.md`。
@@ -505,7 +505,7 @@ python -m venv .venv && .venv/bin/pip install pyyaml requests pytest
 | 治理：計數器 | `test_state_counters_track_activity` | — |
 | 狀態：崩潰重放（H0-02） | `test_kill9_preserves_daily_breaker_and_permits`（SIGKILL 後 daily/熔斷/在途證俱在、新請求仍被擋）, `test_clean_restart_zero_replay_daily_continuous`（優雅關機＝快照＋截日誌→零重放）, `test_snapshot_compaction_equivalence`（壓實前後逐欄位等價） | `test_second_instance_refused_exit3`（單寫鎖→exit 3）, `test_corrupt_journal_mid_exit3`（中損→exit 3＋state_corrupt）, `test_partial_tail_line_dropped`（末行截斷→丟棄續啟） |
 | 併發連線容量（backlog） | `test_concurrent_connect_backlog`（24 個 client 同時 connect 全過；缺陷由外部合規包實測打出，預設 5 即 EAGAIN） | — |
-| 全域閘（l0.2，H1-05） | **實作進行中**：G01–G12 ＋模型式偽隨機（≥2 固定種子×≥2000 動作）＋確定性故障注入，案名隨實作落地登記於 `docs/IMPLEMENT-h1-05.md`；外部 partial kit 14 案屬**部分**參考、非 H1 結案證據 | 同左 |
+| 全域閘（l0.2，H1-05） | **實作完成（12-17）**：G01–G12（9 檔 66 案）＋模型式偽隨機（雙種子×≥2000 動作）＋真實 socket 偽隨機（雙種子×240）＋確定性故障注入全綠，證據 `docs/reviews/2026-12-17-h1-05-final-green.md`；外部 partial kit 14 案屬**部分**參考、非 H1 結案證據 | 同左 |
 | 政策：熱重載 | `test_policy_hot_reload` | `test_policy_reload_bad_file_keeps_old` |
 | 政策：啟動閘門 | — | `test_startup_rejects_bad_policy`(exit 2), `test_startup_rejects_unknown_domain_target`, **H1-01 系列**（`test_policy_validation.py`：daily null 准、jitter≥1 拒、base>max 生效合併拒、小數整數欄位拒） |
 | CLI | `test_cli_version_flag` | `test_cli_requires_socket_and_policy`（exit 2）, `--lease-s`∕`--seed` 經治理測試涵蓋 |
