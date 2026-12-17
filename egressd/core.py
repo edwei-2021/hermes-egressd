@@ -172,6 +172,13 @@ class Governor:
         # 與熱重載走同一把 RLock，啟動/運行兩階段鎖慣例一致。
         with self._lock:
             self.store.load(self)
+        # R1（12-17 專家包）：啟動實際分配的有效 server 容量是不可變基準。
+        # Daemon 只在構造時依 effective server 配置分配 selector/池/FD，
+        # 重載無法長大資源；reload 候選的正規化 server 若與其不同
+        # （含「只改閘」使預設值 64/128→280/640 的隱式跳變）＝
+        # SPEC §6.7.2「現有進程容量不足→restart_required、舊政策續跑」。
+        # 取 store.load 之後的副本：開機調和可能修正有效政策。
+        self._server_runtime = dict(self.policy["server"])
         try:  # 開機讀檔基準：首個操作不得把「啟動即變更」誤記為熱重載
             self._mtime = os.stat(self.policy_path).st_mtime_ns
         except OSError:
@@ -338,10 +345,14 @@ class Governor:
             if pol is None:
                 self._mtime = m  # 壞檔也記 mtime，避免每次操作重試刷日誌
                 return
-            if explicit_server(self.policy_path) != self._server_explicit:
-                # 比對「使用者顯式寫入的 server 段」：正規化 server 預設值
-                # 依 egress_gate 開关联動推導（SERVER_DEFAULTS），互比正規化
-                # 視圖會把「只改閘」的热重载误判成容量变更（假 restart_required）。
+            if (explicit_server(self.policy_path) != self._server_explicit
+                    or pol["server"] != self._server_runtime):
+                # 兩層都要比：①顯式 server 段被編輯＝直接重啟要求；
+                # ②effective server 與啟動實際分配不同＝進程資源撐不住
+                # （R1：熱啟用閘会把預設 64/128 推成 280/640，顯式段兩
+                # 邊都缺席、舊檢查漏判，policy_get 報的容量變成謊言）。
+                # 舊註解仍成立：只比正規化視圖會把「只改閘」誤判——所以
+                # ①用顯式視圖、②用「對比實際分配」而非對比舊正規化值。
                 self._mtime = m
                 self.audit.emit("policy_reload_failed", code="restart_required",
                                 detail="server capacity changes require restart")

@@ -44,6 +44,10 @@ def base_policy(buckets=None, breaker=None, domains=None, **top):
         "buckets": {"fixture": {"rate_per_min": 60000, "burst": 100,
                                 "concurrency": 8, "daily": 100000}},
         "domains": {"127.0.0.1": "fixture", "localhost": "fixture"},
+        # R1（12-17 專家包）：顯式預留 server 容量＝提案 §2 的正確運轉姿態。
+        # 否則「未啟用 64/128 起手＋熱啟用 256-waiter 閘」依 SPEC §6.7.2
+        # 必須 restart_required（進程撐不住），staged 轉換測試的前置就少了。
+        "server": {"max_workers": 280, "max_connections": 640},
     }
     for name, cfg in (buckets or {}).items():
         p["buckets"].setdefault(name, {}).update(cfg)

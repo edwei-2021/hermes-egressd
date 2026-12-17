@@ -30,6 +30,9 @@ def gate_policy(rate=6000.0, burst=5, gate=True):
         "buckets": {"fixture": {"rate_per_min": 6000, "burst": 100,
                                 "concurrency": 50, "protected": False}},
         "domains": {"127.0.0.1": "fixture"},
+        # R1（12-17 專家包）：顯式預留，啟用/停用切換時 effective server
+        # 恆等於啟動實際分配（見 conftest.base_policy 同註）。
+        "server": {"max_workers": 280, "max_connections": 640},
     }
     if gate:
         pol["egress_gate"] = {"rate_per_min": rate, "burst": burst}
