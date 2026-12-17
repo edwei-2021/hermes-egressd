@@ -227,6 +227,22 @@ def test_socket_randomized(ctl, seed):
         bank = Bank()
         pc = EgressClient(d.sock)
         ac = EgressAdminClient(d.admin_sock)
+        # T1（12-17 覆核指定的另一解法）：隨機動作前先注入一組確定性
+        # 首結＋重複結帳配對——宣稱覆蓋不再依賴排程運氣（CI 實測
+        # seed 0xD2A7 的隨機 zomb/zracq 交錯可為零配對）
+        pid0 = d.rpc("acquire", {"bucket": "fixture", "op": "zombie",
+                                 "timeout_s": 0})
+        assert "permit" in pid0.get("result", {}), pid0
+        oc0 = {"http_status": 200}
+        r1 = d.rpc("complete", {"permit_id": pid0["result"]["permit"]["permit_id"],
+                                "outcome": oc0, "error": None})
+        r2 = d.rpc("complete", {"permit_id": pid0["result"]["permit"]["permit_id"],
+                                "outcome": oc0, "error": None})
+        assert not egress_error(r1), r1
+        assert (egress_error(r2)
+                or not r2.get("result", {}).get("success", True)
+                or r2.get("result", {}).get("duplicate")), r2
+        bank.settled_pairs += 1
         eps = [pc.gate_state()["epoch"]]
         ts = [threading.Thread(
             target=lambda c: [run_action(d, pc, ac, bank, act, port)
