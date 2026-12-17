@@ -505,7 +505,7 @@ python -m venv .venv && .venv/bin/pip install pyyaml requests pytest
 | 治理：計數器 | `test_state_counters_track_activity` | — |
 | 狀態：崩潰重放（H0-02） | `test_kill9_preserves_daily_breaker_and_permits`（SIGKILL 後 daily/熔斷/在途證俱在、新請求仍被擋）, `test_clean_restart_zero_replay_daily_continuous`（優雅關機＝快照＋截日誌→零重放）, `test_snapshot_compaction_equivalence`（壓實前後逐欄位等價） | `test_second_instance_refused_exit3`（單寫鎖→exit 3）, `test_corrupt_journal_mid_exit3`（中損→exit 3＋state_corrupt）, `test_partial_tail_line_dropped`（末行截斷→丟棄續啟） |
 | 併發連線容量（backlog） | `test_concurrent_connect_backlog`（24 個 client 同時 connect 全過；缺陷由外部合規包實測打出，預設 5 即 EAGAIN） | — |
-| 全域閘（l0.2，H1-05） | **實作完成（12-17）**：G01–G12（9 檔 66 案）＋模型式偽隨機（雙種子×≥2000 動作）＋真實 socket 偽隨機（雙種子×240）＋確定性故障注入全綠，證據 `docs/reviews/2026-12-17-h1-05-final-green.md`；外部 partial kit 14 案屬**部分**參考、非 H1 結案證據 | 同左 |
+| 全域閘（l0.2，H1-05） | **實作完成（12-17）**：G01–G12（9 檔 66 案）＋模型式偽隨機（雙種子×≥2000 動作）＋真實 socket 偽隨機（雙種子×240）＋確定性故障注入全綠，證據 `docs/reviews/2026-12-17-h1-05-final-green.md`；同日外部覆核 R1/R2/T1 全採納修復（`28a2b59`/`45f4ef7`/`38999cc`，處理紀錄 `docs/reviews/2026-12-17-review-response.md`，全量 254 綠）；外部 partial kit 14 案屬**部分**參考、非 H1 結案證據 | 同左 |
 | 政策：熱重載 | `test_policy_hot_reload` | `test_policy_reload_bad_file_keeps_old` |
 | 政策：啟動閘門 | — | `test_startup_rejects_bad_policy`(exit 2), `test_startup_rejects_unknown_domain_target`, **H1-01 系列**（`test_policy_validation.py`：daily null 准、jitter≥1 拒、base>max 生效合併拒、小數整數欄位拒） |
 | CLI | `test_cli_version_flag` | `test_cli_requires_socket_and_policy`（exit 2）, `--lease-s`∕`--seed` 經治理測試涵蓋 |
