@@ -20,4 +20,7 @@ jobs:
       - name: Import check
         run: python -c "import egressd, egressd_client; print(egressd.__version__, egressd.INTERFACE_VERSION)"
       - name: Tests (all traffic stays on 127.0.0.1 fixtures)
+        # 護欄：本機全量 <4 分鐘；runner 異常拖慢時 10 分鐘快速失敗重跑，
+        # 不讓單一步驟靜默卡 40 分鐘（2026-12-17 兩度 runner 假卡事件）。
+        timeout-minutes: 10
         run: python -m pytest tests -q
