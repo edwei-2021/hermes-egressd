@@ -4,14 +4,19 @@ Run with: python3 -m unittest discover -s tests -p test_review_regressions.py -v
 The separate vendored conformance suite covers real Unix socket behavior.
 """
 import json
+import math
 import os
+import sys
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from egressd.core import Governor
+from egressd.core import Governor, RpcError
 from egressd.statestore import EV_GEP, StateError, StateStore
+from egressd.server import _reject_json_constant
 
 
 class Audit:
@@ -62,6 +67,16 @@ class ReviewRegressions(unittest.TestCase):
         g._reaper_stop.set()
         g._reaper.join(timeout=2)
         g.store.close()
+
+    def test_older_queue_survives_bounded_pass(self):
+        g = self.governor(policy())
+        with g.cond:
+            for i in range(70):
+                g._enqueue(g.state["a"], "get", str(i), g._now() + 60)
+            result = g.acquire("b", "get", timeout_s=0)
+            self.assertEqual(result["deny"]["reason"], "queued_ahead")
+            self.assertEqual(len(g.wait_q["a"]), 6)
+            self.assertGreater(g.gate.tokens, 1)
 
     def test_journal_w_is_wall_time(self):
         g = self.governor(policy())
@@ -148,7 +163,6 @@ class ReviewRegressions(unittest.TestCase):
         self.assertEqual(restored.acquire("a", "get", 0)["deny"]["reason"],
                          "global_rate_exhausted")
 
-
     def test_disable_cancels_waiters(self):
         p = policy()
         g = self.governor(p)
@@ -161,6 +175,32 @@ class ReviewRegressions(unittest.TestCase):
         self.assertEqual(waiter.result["deny"]["retry_after_s"], 0.5)
         self.assertEqual(g.waiters_total, 0)
 
+    def test_server_capacity_reload_requires_restart(self):
+        p = policy()
+        g = self.governor(p)
+        old_epoch = g.gate.epoch
+        p["server"].update(max_workers=120, max_connections=150)
+        self.write(p)
+        g.reload_if_changed(force_audit=True)
+        self.assertEqual(g.gate.epoch, old_epoch)
+        self.assertEqual(g.policy["server"]["max_workers"], 104)
+        self.assertTrue(any(event == "policy_reload_failed"
+                            and fields.get("code") == "restart_required"
+                            for event, fields in self.audit.events))
+
+    def test_retry_hint_timestamp_and_nonfinite_input(self):
+        g = self.governor(policy(gated=False), clock=lambda: 1000.0)
+        b = g.state["a"]
+        b.tokens, b.last_refill = 0.9999, 1000.0
+        self.assertEqual(g.acquire("a", "get", 0)["deny"]["retry_after_s"],
+                         0.001)
+        for value in (float("nan"), float("inf"), -float("inf")):
+            with self.subTest(value=value), self.assertRaises(RpcError):
+                g.acquire("b", "get", value)
+        self.assertTrue(math.isfinite(g.gate_state()["observed_at_wall_s"]))
+        self.assertLess(abs(g.gate_state()["observed_at_wall_s"] - time.time()),
+                        2)
+
     def test_failed_snapshot_never_returns_success(self):
         g = self.governor(policy())
 
@@ -170,6 +210,46 @@ class ReviewRegressions(unittest.TestCase):
         g.store.final_snapshot = fail
         with self.assertRaises(StateError):
             g.shutdown()
+
+    def test_nonstandard_json_constant_is_rejected(self):
+        with self.assertRaises(ValueError):
+            json.loads('{"timeout_s":NaN}',
+                       parse_constant=_reject_json_constant)
+
+    def test_protocol_retry_after_survives_client_mapping(self):
+        # Real deployments install requests. This isolated in-process probe
+        # needs no HTTP session, so a stub permits running without that extra.
+        try:
+            import requests  # noqa: F401
+        except ModuleNotFoundError:
+            sys.modules["requests"] = types.ModuleType("requests")
+        from egressd_client import EgressClient, EgressRetryAfter
+
+        class FakeSocket:
+            def settimeout(self, _timeout):
+                pass
+
+            def connect(self, _path):
+                pass
+
+            def sendall(self, _data):
+                pass
+
+            def recv(self, _length):
+                return (b'{"id":1,"error":{"class":"RETRY_AFTER",'
+                        b'"code":"server_overloaded",'
+                        b'"message":"busy","retry_after_s":0.5}}\n')
+
+            def close(self):
+                pass
+
+        client = EgressClient.__new__(EgressClient)
+        client.socket_path = "/unused"
+        client.rpc_timeout_s = 1.0
+        with mock.patch("egressd_client.socket.socket", return_value=FakeSocket()):
+            with self.assertRaises(EgressRetryAfter) as caught:
+                client._rpc("health", {})
+        self.assertEqual(caught.exception.retry_after_s, 0.5)
 
 
 if __name__ == "__main__":

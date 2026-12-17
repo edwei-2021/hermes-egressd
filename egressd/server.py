@@ -45,6 +45,10 @@ def _err_line(rid, cls, code, msg, retry_after_s=None):
                        ensure_ascii=False) + "\n").encode()
 
 
+def _reject_json_constant(value):
+    raise ValueError(f"non-JSON numeric constant: {value}")
+
+
 def _ok_line(rid, result):
     return (json.dumps({"id": rid, "result": result}, ensure_ascii=False)
             + "\n").encode()
@@ -162,7 +166,7 @@ class Daemon:
     def _dispatch(self, conn, line: bytes):
         rid = None
         try:
-            obj = json.loads(line)
+            obj = json.loads(line, parse_constant=_reject_json_constant)
             if not isinstance(obj, dict) or \
                     not isinstance(obj.get("method"), str):
                 raise ValueError("非請求物件")

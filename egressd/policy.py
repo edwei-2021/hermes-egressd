@@ -245,3 +245,18 @@ def load(path: str) -> tuple[dict, str]:
     policy["server"] = srv
     sha = hashlib.sha256(raw).hexdigest()[:8]
     return policy, sha
+
+
+def explicit_server(path: str):
+    """使用者在政策檔**顯式寫入**的 server 段（沒寫＝None）。
+
+    server 預設容量依 egress_gate 開关联動推導（SERVER_DEFAULTS）；
+    正規化視圖互比會把「只改閘」的热重载误判成容量变更（假 restart_required）。
+    """
+    import yaml
+    try:
+        with open(path, "rb") as f:
+            raw = yaml.safe_load(f.read().decode("utf-8")) or {}
+    except Exception:
+        return None
+    return raw.get("server")

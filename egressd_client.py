@@ -114,7 +114,8 @@ class EgressClient:
         if "error" in msg:
             e = msg["error"]
             cls = _ERR_MAP.get(e.get("code"), EgressPolicy)
-            raise cls(e.get("code", "?"), e.get("message", "?"))
+            raise cls(e.get("code", "?"), e.get("message", "?"),
+                      e.get("retry_after_s"))
         return msg["result"]
 
     def _load_domains(self):

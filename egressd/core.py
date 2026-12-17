@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import os
+import math
 import random
 import threading
 import time
@@ -23,7 +24,8 @@ import uuid
 from collections import deque
 
 from . import __version__, INTERFACE_VERSION
-from .policy import load as policy_load, PolicyError, canonical_sha256
+from .policy import (load as policy_load, PolicyError,
+                     canonical_sha256, explicit_server)
 from .gate import GateState, fx
 from .statestore import (NullStore, StateError, StateStore,          # noqa: F401 再匯出 StateError
                          EV_ACQ, EV_BRK, EV_CMP, EV_DEN, EV_LXP, EV_THR)
@@ -84,6 +86,15 @@ CLOSED_RETENTION_S = 24 * 3600       # 到期∕結案後 closed 保留 24h
 def _seconds_to_midnight() -> float:
     now = time.localtime()
     return max(1.0, 86400 - (now.tm_hour * 3600 + now.tm_min * 60 + now.tm_sec))
+
+
+def _retry_hint(seconds):
+    """Ceil positive retry hints to milliseconds without turning them into 0."""
+    if seconds is None or seconds < 0:
+        return None
+    if seconds == 0:
+        return 0.0
+    return max(0.001, math.ceil(seconds * 1000) / 1000)
 
 
 class Waiter:
@@ -148,10 +159,10 @@ class Governor:
         self.gate = GateState(now=self._now)   # 與調度同基準（可注入假時鐘）
         # H0-02：決策即落盤。未給 state-dir → NullStore（行為同 v0.2）
         self.store = store or NullStore()
-        # 帳簿 `w` 一律是 Unix 牆鐘（StateStore 預設 time.time）：與治理器的
-        # 單調時鐘分離。重播端以 _event_wall/_event_mono 辨識並換錨；把治理器
-        # 時鐘塞回 store 會讓重播把單調秒數誤當牆鐘，憑空補出停機水（P0）。
+        # Journal `w` is a Unix wall timestamp. Keep the store's wall clock
+        # separate from the monotonic clock used by gate credit and deadlines.
         self.policy_sha256 = canonical_sha256(self.policy)
+        self._server_explicit = explicit_server(self.policy_path)
         if (self.policy.get("egress_gate") is not None
                 and isinstance(self.store, NullStore)):
             raise StateError(
@@ -327,6 +338,14 @@ class Governor:
             if pol is None:
                 self._mtime = m  # 壞檔也記 mtime，避免每次操作重試刷日誌
                 return
+            if explicit_server(self.policy_path) != self._server_explicit:
+                # 比對「使用者顯式寫入的 server 段」：正規化 server 預設值
+                # 依 egress_gate 開关联動推導（SERVER_DEFAULTS），互比正規化
+                # 視圖會把「只改閘」的热重载误判成容量变更（假 restart_required）。
+                self._mtime = m
+                self.audit.emit("policy_reload_failed", code="restart_required",
+                                detail="server capacity changes require restart")
+                return
             gate_cfg = pol.get("egress_gate")
             if gate_cfg is not None and isinstance(self.store, NullStore):
                 # 提案 §8：啟用閘需持久層；運行中才冒出閘＝配置錯誤，整檔拒收
@@ -419,7 +438,10 @@ class Governor:
             raise RpcError("DENY_POLICY", "bad_params", "bucket 需為字串")
         if op is not None and not isinstance(op, str):
             raise RpcError("DENY_POLICY", "bad_params", "op 需為字串或 None")
-        if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or timeout_s < 0 or timeout_s > 3600:
+        if (isinstance(timeout_s, bool)
+                or not isinstance(timeout_s, (int, float))
+                or not math.isfinite(timeout_s)
+                or timeout_s < 0 or timeout_s > 3600):
             raise RpcError("DENY_POLICY", "bad_params", "timeout_s 需為 0~3600 的數字")
         if trace_id is not None and not isinstance(trace_id, str):
             raise RpcError("DENY_POLICY", "bad_params", "trace_id 需為字串或 None")
@@ -445,7 +467,14 @@ class Governor:
             deny = self._prechecks(b)
             if deny:
                 return self._deny(b, deny, now0)
-            if self.wait_q.get(bucket):
+            # The bounded pass may have left an older eligible round behind.
+            # A different bucket with an empty FIFO must not bypass it.
+            older_ready = (budget_out and self.gate.enabled
+                           and self.waiters_total > 0
+                           and self.gate.can_grant(self._now())
+                           and any(self._locally_eligible(name, self._now())
+                                   for name, q in self.wait_q.items() if q))
+            if self.wait_q.get(bucket) or older_ready:
                 reason, retry_after = "queued_ahead", 0.5
             else:
                 d = self._try_issue(b, op, trace_id)
@@ -759,6 +788,7 @@ class Governor:
         protected = bool(b.cfg["protected"]) if b is not None else False
         if b is not None:
             b.counters["denied"] += 1
+        retry_after = _retry_hint(retry_after)
         self.audit.emit("acquire_deny", bucket=(b.name if b else "?"),
                         reason=reason,
                         retry_after_s=retry_after,
@@ -810,7 +840,7 @@ class Governor:
     def gate_state(self) -> dict:
         with self._lock:
             g = self.gate
-            now = time.monotonic()
+            now = self._now()
             projected = g.peek_tokens(now)
             active_visit = None
             if g.enabled and self.active_bucket is not None:
@@ -826,7 +856,7 @@ class Governor:
                 "cursor_bucket": self.cursor if g.enabled else None,
                 "active_visit": active_visit,
                 "journal_ok": self.store.journal_ok,
-                "observed_at_wall_s": round(now, 3),
+                "observed_at_wall_s": round(time.time(), 3),
             }
 
     def _rollover(self, b: BucketState):
@@ -843,7 +873,7 @@ class Governor:
                 # fail-closed／到頂：一律無倒數，等人工 breaker_reset（H1-02）
                 return ("breaker_open", -1.0)
             if now < b.open_until:
-                return ("breaker_open", round(b.open_until - now, 3))
+                return ("breaker_open", b.open_until - now)
             if b.probe_outstanding:
                 return ("breaker_open", 0.5)   # 探測證在途，其餘一律候診
         if b.cfg.get("daily") and b.daily_used >= b.cfg["daily"]:
@@ -856,7 +886,7 @@ class Governor:
         # 全局無水時不設探測旗、不扣桶令牌——探測名額不白耗。
         if self.gate.enabled and not self.gate.can_grant(now):
             return {"wait": ("global_rate_exhausted",
-                             max(0.05, round(self.gate.seconds_to_next(now), 3)))}
+                             self.gate.seconds_to_next(now))}
         half_open_probe = (b.open_until is not None and now >= b.open_until
                            and not b.cfg["protected"] and not b.give_up)
         if half_open_probe:
@@ -872,10 +902,10 @@ class Governor:
         b.tokens = min(float(b.cfg["burst"]), b.tokens + (now - b.last_refill) * rate)
         b.last_refill = now
         if b.tokens < 1.0:
-            return {"wait": ("rate_exhausted", round((1.0 - b.tokens) / rate, 3))}
+            return {"wait": ("rate_exhausted", (1.0 - b.tokens) / rate)}
         if b.active >= int(b.cfg["concurrency"]):
             earliest = min((p["_deadline"] for p in b.permits.values()), default=now)
-            return {"wait": ("no_slot", round(max(0.05, earliest - now), 3))}
+            return {"wait": ("no_slot", max(0.05, earliest - now))}
         b.tokens -= 1.0
         return {"permit": self._issue(b, op, trace_id, probe=False)}
 
@@ -926,7 +956,7 @@ class Governor:
         if reason == "global_rate_exhausted" and self.gate.enabled:
             self.gate.denied += 1     # gate_state.denied：只計全局水拒證
         out = {"deny": {"reason": reason,
-                        "retry_after_s": (None if retry_after < 0 else round(retry_after, 3)),
+                        "retry_after_s": _retry_hint(retry_after),
                         "protected": bool(b.cfg["protected"]),
                         "waited_s": round(self._now() - waited0, 3)}}
         self.audit.emit("acquire_deny", bucket=b.name, reason=reason,
