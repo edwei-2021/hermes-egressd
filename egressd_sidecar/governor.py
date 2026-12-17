@@ -1,0 +1,146 @@
+"""Minimal L0.2 UDS client with strict grant and settlement handling.
+
+This module deliberately does not use requests or the repo's egressd_client:
+the latter performs HTTP itself. The sidecar needs only the existing JSONL
+RPCs: domains, acquire, and complete. A lost acquire reply is uncertain; it is
+never retried automatically. Complete may retry with the *same* permit ID.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import socket
+from dataclasses import dataclass
+from urllib.parse import urlsplit
+
+
+class GovernorProtocolError(RuntimeError):
+    pass
+
+
+class AcquireUncertain(GovernorProtocolError):
+    """The daemon might have persisted a grant; do not send origin traffic."""
+
+
+class GovernorDenied(GovernorProtocolError):
+    def __init__(self, code: str, retry_after_s=None):
+        super().__init__(code)
+        self.code, self.retry_after_s = code, retry_after_s
+
+
+@dataclass(frozen=True)
+class Grant:
+    permit_id: str
+    bucket: str
+    lease_s: float
+
+
+class UnixGovernor:
+    def __init__(self, socket_path: str, rpc_timeout_s: float = 15):
+        self.socket_path = socket_path
+        self.rpc_timeout_s = rpc_timeout_s
+
+    def _rpc_sync(self, method: str, params: dict, timeout: float) -> dict:
+        payload = (json.dumps({"id": 1, "method": method,
+                               "params": params}, allow_nan=False) + "\n").encode()
+        if len(payload) > 65536:
+            raise GovernorProtocolError("request_too_large")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(self.socket_path)
+            s.sendall(payload)
+            data = bytearray()
+            while b"\n" not in data:
+                part = s.recv(65536)
+                if not part:
+                    raise GovernorProtocolError("reply_truncated")
+                data.extend(part)
+                if len(data) > 1048576:
+                    raise GovernorProtocolError("reply_too_large")
+        try:
+            msg = json.loads(bytes(data).split(b"\n", 1)[0])
+            if not isinstance(msg, dict) or msg.get("id") != 1:
+                raise ValueError("unexpected RPC id")
+            if msg.get("error"):
+                err = msg["error"]
+                raise GovernorDenied(str(err.get("code", "unknown")),
+                                     err.get("retry_after_s"))
+            result = msg["result"]
+            if not isinstance(result, dict):
+                raise ValueError("invalid result")
+            return result
+        except GovernorDenied:
+            raise
+        except (ValueError, KeyError, TypeError) as exc:
+            raise GovernorProtocolError("malformed_reply") from exc
+
+    async def _rpc(self, method: str, params: dict, timeout: float) -> dict:
+        return await asyncio.to_thread(self._rpc_sync, method, params, timeout)
+
+    async def bucket_for(self, url: str) -> str:
+        parts = urlsplit(url)
+        if (parts.scheme not in {"http", "https"} or not parts.hostname
+                or parts.username is not None or parts.password is not None):
+            raise GovernorDenied("invalid_url")
+        host = parts.hostname.lower().rstrip(".")
+        try:
+            domains = (await self._rpc("domains", {}, self.rpc_timeout_s))["domains"]
+        except (KeyError, TypeError) as exc:
+            raise GovernorProtocolError("bad_domains") from exc
+        if not isinstance(domains, dict):
+            raise GovernorProtocolError("bad_domains")
+        if host in domains:
+            return str(domains[host])
+        choices = [(len(pattern), bucket) for pattern, bucket in domains.items()
+                   if isinstance(pattern, str) and pattern.startswith("*.")
+                   and (host == pattern[2:] or host.endswith(pattern[1:]))]
+        if choices:
+            return str(max(choices)[1])
+        raise GovernorDenied("no_bucket_map")
+
+    async def acquire(self, bucket: str, op: str, trace_id: str,
+                      timeout_s: float = 0.0) -> Grant:
+        timeout = max(self.rpc_timeout_s, timeout_s + 10)
+        try:
+            result = await self._rpc("acquire", {"bucket": bucket, "op": op,
+                                                "trace_id": trace_id,
+                                                "timeout_s": timeout_s}, timeout)
+            if "deny" in result:
+                deny = result["deny"]
+                raise GovernorDenied(str(deny["reason"]), deny.get("retry_after_s"))
+            permit = result["permit"]
+            pid, bkt, lease = (permit["permit_id"], permit["bucket"],
+                               permit["lease_s"])
+            if (not isinstance(pid, str) or not pid or bkt != bucket or
+                    isinstance(lease, bool) or not isinstance(lease, (int, float)) or
+                    not math.isfinite(lease) or lease <= 0):
+                raise ValueError("invalid permit")
+            return Grant(pid, bkt, float(lease))
+        except GovernorDenied:
+            raise
+        except (OSError, TimeoutError, GovernorProtocolError, ValueError,
+                KeyError, TypeError) as exc:
+            raise AcquireUncertain("acquire_uncertain") from exc
+
+    async def complete(self, grant: Grant, *, status: int | None = None,
+                       error: str | None = None) -> None:
+        if (status is None) == (error is None):
+            raise ValueError("exactly one of status or error is required")
+        if status is not None and (isinstance(status, bool) or
+                                   not isinstance(status, int) or
+                                   not 100 <= status <= 599):
+            raise ValueError("status must be a real HTTP status")
+        params = {"permit_id": grant.permit_id,
+                  "outcome": {"http_status": status} if status is not None else None,
+                  "error": error}
+        last_error = None
+        for attempt in range(3):
+            try:
+                await self._rpc("complete", params, self.rpc_timeout_s)
+                return
+            except (OSError, TimeoutError, GovernorProtocolError) as exc:
+                last_error = exc
+                if attempt < 2:
+                    await asyncio.sleep(0.2 * (attempt + 1))
+        raise GovernorProtocolError("complete_unresolved") from last_error
