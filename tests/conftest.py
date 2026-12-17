@@ -309,6 +309,7 @@ def fixture_http():
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield srv
     srv.shutdown()
+    srv.server_close()   # T1（12-17 覆核）：雙關，留 listening socket 會佔端口
 
 
 @pytest.fixture

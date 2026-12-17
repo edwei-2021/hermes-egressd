@@ -143,6 +143,9 @@ class Bank:
         self.http_ok = 0            # 客戶端完成往返的請求數
         self.sent = 0               # 發出的 req 動作數
         self.errors = []
+        # T1（12-17 覆核）：宣稱覆蓋要實績計數，不靠「動作了生成就算」
+        self.settled_pairs = 0      # 實際完成的首結成功＋重複拒的配對數
+        self.epoch_track = []       # 每次改檔後同序列化下讀到的 epoch
 
 
 def run_action(ctl, pc, ac, bank, act, port):
@@ -177,7 +180,10 @@ def run_action(ctl, pc, ac, bank, act, port):
             dup = (egress_error(r2)
                    or not r2.get("result", {}).get("success", True)
                    or r2.get("result", {}).get("duplicate"))
-            if not (first_ok and dup):
+            if first_ok and dup:
+                with bank.lock:
+                    bank.settled_pairs += 1
+            else:
                 bank.errors.append(f"C2 重複結帳 r1={r1} r2={r2}")
         elif a == "zracq":
             r = ctl.rpc("acquire", {"bucket": "fixture", "op": "zombie",
@@ -186,8 +192,14 @@ def run_action(ctl, pc, ac, bank, act, port):
                 with bank.lock:
                     bank.zombies.append(r["result"]["permit"]["permit_id"])
         elif a == "rw":
-            ctl.rewrite_policy(_variant(act["v"]))
-            ctl.result("state", {"bucket": "fixture"})   # 觸發熱重載
+            # T1：改檔與 epoch 讀取同序列化（同一把鎖內），追蹤逐次 epoch
+            with bank.lock:
+                ctl.rewrite_policy(_variant(act["v"]))
+                ctl.result("state", {"bucket": "fixture"})   # 觸發熱重載
+                try:
+                    bank.epoch_track.append(pc.gate_state()["epoch"])
+                except Exception:               # 重載瞬間讀取容錯
+                    pass
         elif a == "adm":
             if act["op"] == "breaker_reset":
                 ac.breaker_reset("fixture", reason="randomized")
@@ -247,6 +259,12 @@ def test_socket_randomized(ctl, seed):
         g = pc.gate_state()
         assert -1e-9 <= g["tokens"] <= g["burst"] + 1e-9, g
         assert eps[-1] >= eps[0], eps
+        # T1（12-17 覆核）：逐次改檔在同一序列化下追蹤 epoch，
+        # 每次讀取都不得低於前值（不是只比首尾兩點）
+        assert len(bank.epoch_track) >= 1
+        assert all(b >= a for a, b in zip(bank.epoch_track,
+                                          bank.epoch_track[1:])), \
+            f"epoch 倒退：{bank.epoch_track}"
         assert g["waiters_total"] == 0, g
 
         if bank.errors:
@@ -260,5 +278,12 @@ def test_socket_randomized(ctl, seed):
         assert bank.codes.get("no_bucket_map", 0) > 0             # 未註冊主機面
         zomb_done = sum(1 for a in acts if a["a"] == "zomb")
         assert zomb_done > 0
+        # T1（12-17 覆核）：C2 的重複結帳覆蓋要有「實際成功配對」實績，
+        # 生成 zomb 動作本身不構成證據
+        assert bank.settled_pairs > 0, \
+            f"seed={seed:#x} 無一組成功的首結＋重複結帳配對"
     finally:
+        # T1（12-17 覆核）：本地 HTTP fixture 雙關——先停接受新連線，
+        # 再關 listening socket（只 shutdown 會留 socket 佔用）
         srv.shutdown()
+        srv.server_close()
