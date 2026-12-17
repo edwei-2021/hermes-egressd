@@ -73,7 +73,9 @@ def test_randomized_model_gate(tmp_path, seed):
         f.write(yaml.safe_dump(pol))
     clk = Clock()
     audit = AuditLog(os.path.join(tmp, "a.jsonl"))
-    store = StateStore(os.path.join(tmp, "state"), audit, clock=clk)
+    # Journal `w` is wall time. Virtual gate credit still uses `clk` below.
+    store = StateStore(os.path.join(tmp, "state"), audit,
+                       clock=lambda: 1_735_000_000.0 + clk.t)
     gov = Governor(pf, audit, seed=seed, store=store, clock=clk)
 
     log = []                      # 動作日誌（失敗時可重放）

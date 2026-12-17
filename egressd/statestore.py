@@ -49,6 +49,21 @@ def _w2m(mono: float, wall: float, t_w):
     return None if t_w is None else mono - (wall - float(t_w))
 
 
+def _event_wall(w, now_wall):
+    """Recognize old journals whose `w` was accidentally monotonic uptime.
+
+    Their event order and explicitly stored token balance remain authoritative,
+    but no Unix time can be reconstructed from an uptime across restarts.
+    """
+    value = float(w)
+    return value if 946684800 <= value <= now_wall + 86400 else None
+
+
+def _event_mono(mono, wall, w):
+    event_wall = _event_wall(w, wall)
+    return mono if event_wall is None else _w2m(mono, wall, event_wall)
+
+
 def _fsync_dir(dir_path: str) -> None:
     fd = os.open(dir_path, os.O_RDONLY)
     try:
@@ -92,7 +107,7 @@ class StateStore:
         # clock=None 於**建構當下**解析 time.time：def 期預設值會
         # 凍結舊引用，monkeypatch 時間模組（時鐘注入）無效
         # （與引擎修正 B 同根因）。
-        self.clock = clock if clock is not None else time.time
+        self.clock = clock if clock is not None else time.time  # Unix wall time
         self.dir = str(dir_path)
         self.audit = audit
         try:
@@ -127,8 +142,8 @@ class StateStore:
         self.seq += 1
         rec = {"s": self.seq, "t": kind, "w": round(self.clock(), 3)}
         rec.update(fields)
-        j = self._journal()
         try:
+            j = self._journal()
             j.write(json.dumps(rec, ensure_ascii=False,
                                separators=(",", ":")) + "\n")
             j.flush()                   # 進核心頁快取：擋得住 kill -9
@@ -205,9 +220,12 @@ class StateStore:
             self.append(EV_GEP, epoch=epoch, action=action,
                         policy_sha256=sha256, effective_policy=effective,
                         gate=gate_rec)
-        except StateError:
+        except (StateError, OSError) as e:
+            self.journal_ok = False
             g.journal_ok = False
             gov.audit.emit("gate_journal_failed", action=action, epoch=epoch)
+            if isinstance(e, OSError):
+                raise StateError("io", f"GEP journal write failed: {e}") from e
             raise
         if action == "disable":
             g.disable(sha256, epoch)
@@ -297,11 +315,15 @@ class StateStore:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, snap_path)          # 原子換檔
+            _fsync_dir(self.dir)
             if truncate_journal:
                 if self._j is not None:
                     self._j.close()
                     self._j = None
-                open(self.jpath, "w").close()   # 截日誌（seq 過濾已防雙計）
+                with open(self.jpath, "w") as journal:
+                    journal.flush()
+                    os.fsync(journal.fileno())
+                _fsync_dir(self.dir)
                 self.lines = 0
                 self.snap_seq = self.seq
                 self.last_snap = time.time()
@@ -368,6 +390,9 @@ class StateStore:
             if g.policy_sha256 != intent.get("sha256"):
                 raise StateError("corrupt", "轉換意圖雜湊與已落帳 GEP 不一致")
             self.clear_intent()
+        # Replayed credit is a committed waterline, not a wall-clock refill
+        # base. Rebase before a changed-policy boot invokes g.refill().
+        g.rebase_startup()
         gate_cfg = gov.policy.get("egress_gate")
         cur_sha = canonical_sha256(gov.policy)
         if gate_cfg is not None:
@@ -388,8 +413,7 @@ class StateStore:
             # 政策檔拿掉閘：以新 epoch 停用（回滾正典＝新 epoch 停用）
             self.transition(gov, "disable", sha256=cur_sha,
                             effective=gov.policy, post_tokens=None)
-        # 保守 rebase：停機與牆鐘跳變一律不補水（提案 §8）
-        g.rebase_startup()
+        # Enabling/reloading already anchors the new epoch to this process.
 
     def _load_snapshot(self):
         path = os.path.join(self.dir, "state.json")
@@ -519,7 +543,8 @@ class StateStore:
             pid = ev["id"]
             b.permits[pid] = {
                 "permit_id": pid, "bucket": b.name, "op": "?",
-                "trace_id": None, "issued_at": ev["w"],
+                "trace_id": None,
+                "issued_at": _event_wall(ev["w"], wall) or wall,
                 "expires_at": float(ev["exp"]),
                 "lease_s": b.lease_s(gov.default_lease()),
                 "probe": ev.get("p"),
@@ -531,7 +556,7 @@ class StateStore:
             tk = ev.get("tk")
             if tk:
                 b.tokens = float(tk[0])
-                b.last_refill = mono - (wall - float(tk[1]))
+                b.last_refill = _event_mono(mono, wall, tk[1])
             # l0.2：帶 epoch＋發證後全局餘額（定點整數）；pre-gate 舊行無此欄
             if "g" in ev:
                 if ev.get("e") != gov.gate.epoch:
@@ -543,7 +568,7 @@ class StateStore:
                 # 水位時刻須錨在**事件當下**（與快照 refill_w 同法）；
                 # 若錨在重播處理時刻，事件間距的補水會被整段抹除，
                 #  reload 費率情境重播後餘額偏低→假拒（legacy 抓到）。
-                gov.gate.last_refill = _w2m(mono, wall, float(ev["w"])) or mono
+                gov.gate.last_refill = _event_mono(mono, wall, ev["w"])
         elif t == EV_DEN:
             b.counters["denied"] += 1
             if "g" in ev:                    # l0.2：拒證當下全域水位定點
@@ -553,7 +578,7 @@ class StateStore:
                         f"日誌 s={ev['s']}：deny 引用未知 epoch "
                         f"{ev.get('e')!r}（拒服待修）")
                 gov.gate.tokens = unfx(ev["g"])
-                gov.gate.last_refill = _w2m(mono, wall, float(ev["w"])) or mono
+                gov.gate.last_refill = _event_mono(mono, wall, ev["w"])
         elif t == EV_CMP:
             pid = ev["id"]
             if ev.get("dup"):
@@ -570,13 +595,14 @@ class StateStore:
             b.counters["completed"] += 1
             self._count_outcome(b, ev)
         elif t == EV_THR:
-            b.throttles.append(mono - (wall - float(ev["w"])))
+            # Unknown legacy event time is retained as recent, conservatively.
+            b.throttles.append(_event_mono(mono, wall, ev["w"]))
         elif t == EV_BRK:
             evk = ev["ev"]
             if evk == "open":
                 b.level = int(ev["lvl"])
                 b.open_until = mono + max(0.0, float(ev["until_w"]) - wall)
-                b.opened_at_wall = ev["w"]
+                b.opened_at_wall = _event_wall(ev["w"], wall) or wall
                 b.give_up = bool(ev.get("gu"))
                 b.probe_outstanding = False
                 b.active_probe_id = None
@@ -628,7 +654,7 @@ class StateStore:
             g.tokens = unfx(gate["post_tokens"])
             # GEP 的 post_tokens 對應「寫入當下」，重播須錨回事件時間
             # （同 ACQ 全域欄修法），否則 reload→重播補水區間失真。
-            g.last_refill = _w2m(mono, wall, float(ev["w"])) or mono
+            g.last_refill = _event_mono(mono, wall, ev["w"])
         self._gep_epochs.add(epoch)
 
     @staticmethod

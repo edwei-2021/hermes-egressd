@@ -148,8 +148,9 @@ class Governor:
         self.gate = GateState(now=self._now)   # 與調度同基準（可注入假時鐘）
         # H0-02：決策即落盤。未給 state-dir → NullStore（行為同 v0.2）
         self.store = store or NullStore()
-        if isinstance(self.store, StateStore):
-            self.store.clock = self._now   # 帳簿事件時刻與調度同基準（l0.2）
+        # 帳簿 `w` 一律是 Unix 牆鐘（StateStore 預設 time.time）：與治理器的
+        # 單調時鐘分離。重播端以 _event_wall/_event_mono 辨識並換錨；把治理器
+        # 時鐘塞回 store 會讓重播把單調秒數誤當牆鐘，憑空補出停機水（P0）。
         self.policy_sha256 = canonical_sha256(self.policy)
         if (self.policy.get("egress_gate") is not None
                 and isinstance(self.store, NullStore)):
@@ -341,9 +342,13 @@ class Governor:
                     self.store.transition(self, action,
                                           sha256=canonical_sha256(pol),
                                           effective=pol, post_tokens=post)
-                except (StateError, ValueError) as e:
+                except StateError as e:
                     # 模糊寫入由 transition fail-closed（journal_ok=False）；
-                    # 記憶體未動，不記 mtime：磁碟復原後下一輪再試。
+                    self.audit.emit("policy_reload_failed", detail=str(e))
+                    if e.code in ("io", "corrupt") or not self.store.journal_ok:
+                        raise
+                    return
+                except ValueError as e:
                     self.audit.emit("policy_reload_failed", detail=str(e))
                     return
                 self.policy_hash = sha

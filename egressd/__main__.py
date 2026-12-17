@@ -59,6 +59,9 @@ def main(argv=None):
             print(f"狀態層拒絕啟動（{e.code}），fail-closed: {e.message}",
                   file=sys.stderr)
             return 3
+        except OSError as e:
+            print(f"狀態層 I/O 失敗，fail-closed: {e}", file=sys.stderr)
+            return 3
     try:
         gov = Governor(a.policy, audit, seed=a.seed, lease_override=a.lease_s,
                        store=store)
@@ -72,6 +75,9 @@ def main(argv=None):
         audit.emit("state_corrupt", code=e.code, detail=e.message)
         print(f"狀態層拒絕啟動（{e.code}），fail-closed: {e.message}",
               file=sys.stderr)
+        return 3
+    except OSError as e:
+        print(f"啟動時狀態 I/O 失敗，fail-closed: {e}", file=sys.stderr)
         return 3
     admin_path = a.admin_socket or (a.socket + ".admin")
     try:
