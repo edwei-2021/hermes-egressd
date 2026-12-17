@@ -10,13 +10,28 @@ ExecStart=/home/kevin/Rebuild202612/hermes-egressd/.venv/bin/python -m egressd \
     --socket ${RUNTIME_DIRECTORY}/egressd.sock \
     --policy /home/kevin/Rebuild202612/hermes-egressd/policy/buckets.yaml \
     --audit /home/kevin/.hermes/logs/egressd_audit.jsonl
+# 停止紀律（§6.7.6，12-17 外部審查修正）：__main__ 只接 KeyboardInterrupt、
+# 不接 SIGTERM——ExecStop 必須同步走管理面 shutdown RPC 等到行程真正退出，
+# systemd 不得以裸 signal 停止本服務（會跳過快照∕日誌截斷紀律）。
+ExecStop=/home/kevin/Rebuild202612/hermes-egressd/.venv/bin/python \
+    /home/kevin/Rebuild202612/hermes-egressd/scripts/admin_shutdown.py \
+    --admin-socket ${RUNTIME_DIRECTORY}/egressd.sock.admin --timeout 8
+# 排空 2 秒＋RPC∕退出餘量
+TimeoutStopSec=10
 Restart=on-failure
 RestartSec=5
-# 政策非法 exit 2、狀態層讀不懂/單寫鎖被佔 exit 3：重啟三次仍起不來就留在失敗態等人修（不無限重刷）
-SuccessExitStatus=2 3
+# 退出碼：0 正常∕優退｜2 政策非法｜3 狀態層∕鎖失敗｜4 排空逾時。
+# 2∕3 是「不該自動重啟∕更不是成功」的壞狀態（12-17 外部審查修正：原
+# SuccessExitStatus=2 3 寫反——把非法政策∕狀態損毀當成功會掩蓋故障），
+# 改 RestartPreventExitStatus 讓單元留在可見失敗態等人修；4 告警政策另案。
+RestartPreventExitStatus=2 3
+# 連環崩壞不刷屏重啟
+StartLimitIntervalSec=60
+StartLimitBurst=3
 NoNewPrivileges=true
 ProtectSystem=strict
 ReadWritePaths=/home/kevin/.hermes/logs /run/user
+# 政策檔採路徑∕環境變數引用，repo 內不得出現任何密鑰（Ed 紅線）。
 
 [Install]
 WantedBy=multi-user.target

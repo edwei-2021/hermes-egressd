@@ -394,7 +394,7 @@ CLOSED ──窗內 trip_count 次 429──► OPEN(level=1, 冷卻 base_s·2^0
 ### 6.7.6 容量三層∕關機∕退出碼
 * WAITING 紀錄≤§6.7.2；已接受連線 FD≤`max_connections`（含 idle∕半行解析，不佔工作緒）；工作緒≤`max_workers` 且**先解析方法才配置**（selector 預准入；到頂→`server_overloaded` 尽力送、送不到＝傳輸失敗）。
 * 工作緒池劃分：acquire ≥`max_waiters_total+8`、complete 8、其餘資料∕管理方法 8；保留額未滿足前不得挪用。
-* 優雅關機：停接受→全部 WAITING 以 `daemon_shutdown` 取消→**排空 ≤2 秒**→最終快照＋關閉 store；全成才算成功。排空逾時→關剩餘連線（呼叫端可能見**結果未確定**的傳輸錯誤）並以**非零退出碼 4** 離開（禁止 `os._exit(0)` 掩蓋失敗快照；systemd `SuccessExitStatus` 維持 `2 3`，4＝告警）。
+* 優雅關機：停接受→全部 WAITING 以 `daemon_shutdown` 取消→**排空 ≤2 秒**→最終快照＋關閉 store；全成才算成功。排空逾時→關剩餘連線（呼叫端可能見**結果未確定**的傳輸錯誤）並以**非零退出碼 4** 離開（禁止 `os._exit(0)` 掩蓋失敗快照；4＝告警）。**部署停止紀律（12-17 外部審查修正）**：`__main__` 只接 `KeyboardInterrupt`、不接 SIGTERM，故 systemd **禁止**以裸 signal 停止——`ExecStop` 必須同步走管理面 `shutdown` RPC（`scripts/admin_shutdown.py`）等到行程真正退出，`TimeoutStopSec` 取排空 2 秒＋回應∕退出餘量；**`SuccessExitStatus` 不得含 2∕3**（2＝政策非法、3＝狀態層∕鎖失敗，皆非成功），改以 `RestartPreventExitStatus=2 3` 讓單元留在可見失敗態，4 的重啟∕告警政策另案定義。
 * 退出碼總表：0 正常∕優退｜2 政策非法∕啟用閘無 state-dir｜3 狀態讀不懂∕鎖被佔∕帳寫失敗 fail-closed｜**4 排空逾時（新增）**。
 
 ### 6.7.7 持久化（提案 §8∕§9 全文為準）
@@ -456,7 +456,8 @@ python -m egressd --socket /run/user/1000/egressd.sock \
     [--admin-socket PATH] [--state-dir DIR] [--lease-s 120] [--seed 0]
 #   非法政策檔 → exit 2（l0.2：啟用全域閘卻 `--state-dir ""` 亦非法）；
 #   狀態層讀不懂或單寫鎖被佔 → exit 3（H0-02，§6.6）；
-#   優雅關機排空逾時 → exit 4（l0.2，§6.7.6；systemd SuccessExitStatus 維持 "2 3"，4 觸發告警）
+#   優雅關機排空逾時 → exit 4（l0.2，§6.7.6；4 觸發告警。2∕3 皆非成功——
+#   systemd 用 RestartPreventExitStatus="2 3"，停止一律走 admin shutdown RPC）
 #   --audit 省略時預設 <socket>.audit.jsonl；--state-dir 預設 <socket>.state.d，
 #   傳空字串＝停用持久化（NullStore，行為同 v0.2）
 
@@ -516,29 +517,83 @@ python -m venv .venv && .venv/bin/pip install pyyaml requests pytest
 
 已知未測（誠實聲明，供審查者補刀）：多進程同時 `breaker_reset` 的競態細節、`closed` Ring 期滿 2000 筆後的 late-complete 邊緣、socket 權限（0660/0600）在跨群組使用者下的實際 OS 層拒斥（目前測到的是權限位與方法面隔離，非多使用者環境）、系統時鐘大幅跳變／休眠醒來後 wall↔monotonic 換算的極端誤差（H0-02 有換算式與重放測試，未做時鐘操弄）、壓實中途（快照寫好、日誌未截）被 kill 的崩潰窗（重放有 seq 過濾保護，未實測該中點）。
 
-## 13. 瀏覽器 sidecar 契約（H0-04∕H0-05；本節為契約，實作隨 P5 落地）
+## 13. 瀏覽器 sidecar 契約（H0-04∕H0-05；v2，依 2026-12-17 外部審查改寫，實作隨 P5 落地）
 
-Playwright 抓取不走 `egressd_client`（它是 requests 系），改經**瀏覽器 sidecar**，契約如下：
+> 本節 v1（session tag 以 HTTP header 注入、proxy 逐請求 acquire）經外部審查判定在
+> HTTPS 下物理不可達且會向目的站洩漏控制暗記，全文作廢。正典審查＝
+> `docs/reviews/2026-12-17-p5-sidecar-external-review.md`；參考實作＝`reference/p5-sidecar-20261217/`。
 
-### 13.1 結構
+**規範摘要（逐段對應審查 replacement）**：對受管 Chromium contexts，sidecar 在**經驗證的
+網路前攔截點**對每個受支援的瀏覽器 HTTP(S) 請求**與每個 redirect 跳**設閘：依 governor
+域名表解析當前行目的主機，在繼續該跳之前領一張證；deny∕unmapped∕結果未確定∕配不上
+permit 的請求一律**在目的站 I/O 之前失敗**。每張證**恰好結帳一次**，結帳值取真實瀏覽器
+回應或錯誤終端事件。context 以 `service_workers="block"`（設於 `new_context`，非
+`launch`）＋**經認證的 loopback proxy** 啟動。proxy 在 HTTP∕CONNECT 邊界對 context
+做認證並施加主機級准入；它**看不到** HTTPS 隧道內的請求∕內容∕數目，**不得把 CONNECT
+成功當 200**，暗記不出現在 origin headers。`ANOMALY` 記錄可觀察到的違規連線∕請求並在
+觀察點阻擋；受管面之外的直連（WebRTC∕QUIC∕未掛 proxy 的程式）在本里程碑宣稱之外，
+需另立 OS 級網路隔離∕監控里程碑才能主張更強覆蓋。
 
-* L4 起一個 **loopback HTTP(S) proxy**（僅綁 127.0.0.1），Chromium 以 `--proxy-server` 掛它；**不做 TLS 攔截**（Ed 紅線）：HTTPS 只做 CONNECT 轉發，proxy 看得到「連到哪個 host:port」，看不到路徑∕內容。
-* 每個 browser context 帶 **session tag**（HTTP header 注入），proxy 以 tag 對應到「這條 session 目前准用哪些桶∕許可證」。
-* `launch(..., service_workers="block")`：SW 會繞過 proxy 直連，一律封殺，避免治理旁路。
+### 13.1 結構∕身分
 
-### 13.2 治理規則
+* sidecar＝loopback HTTP(S) proxy（僅綁 `127.0.0.1`，隨機端口）＋瀏覽器層攔截 adapter。**不做 TLS 攔截**（Ed 紅線）。
+* **context 身分＝per-context proxy credentials**（`Proxy-Authorization`）：每 context
+  一組短效隨機憑證（`new_context(proxy={...username, password})`），綁定 context、
+  不落日誌、到期∕錯誤即拒；缺失∕過期憑證**在開 CONNECT 之前**拒掉
+  （`ANOMALY untagged_connect`，407）。同一 TCP 連線中途不得改賦 context。
+* HTTP 路徑轉發前**剝除一切控制 headers**；HTTPS 不依賴隧道內 headers。
+* 攔截∕事件監聽器（`requestPaused`∕`requestfinished`∕`requestfailed`）必須在
+  **建立頁面∕導航之前**安裝；裝不齊的流量類別只能擋掉或明確除外，不留縫隙。
 
-* **領證粒度＝每筆實際 HTTP 請求**：proxy 對每個到在册主機的請求（含 subresources）向 daemon `acquire`；deny 就回本地錯誤∕斷連，請求不外出。
-* **熔斷歸證用真狀態碼**：以 Playwright `requestfinished`∕`requestfailed` 事件的真實 response status∕錯誤歸證（`complete`）；**HTTPS CONNECT 成功絕不當 200**——CONNECT 只證明通道建立，狀態碼一律等事件。
-* 事件遲於請求完成抵達是常態（pipeline 併發），歸證以 request URL＋session tag 配對 permit；配不上 → 走 ANOMALY。
+### 13.2 治理規則∕狀態機（逐請求身份序列化）
 
-### 13.3 ANOMALY 邊界（誠實聲明）
+| 狀態 | 觸發 | 動作 |
+|---|---|---|
+| PAUSED | 攔截事件 | **先佔配對表槽位**再解析域名、`acquire`（有限 timeout）。無有效證不准有任何網路動作。 |
+| DENIED | 政策拒∕unmapped∕表滿∕acquire 結果未確定 | 失敗該暫停請求。**無已知證絕不 `complete`**。未確定 acquire 可能已耗證：留稽核、讓 lease 過期，**絕不自動重試 acquire**。 |
+| GRANTED | 有效 `permit_id` | 安裝唯一配對條目→繼續**這一**請求∕跳。continue 失敗→以 `complete(error="preflight_failed")` 結一次。 |
+| IN_FLIGHT | 請求出發 | 於 `requestfinished` 以**真實狀態碼**結帳（404/429/503 不是網路失敗）；`requestfailed` 以 error 結。 |
+| SETTLING | 終端事件∕context 關閉 | 按 permit ID `complete`；傳輸失敗**以同一 ID 重試**並保留未結記錄。恰好結一次。 |
 
-proxy 內**可分辨**且只記不擋的事件（`egressd` audit 之外另檔，前綴 `ANOMALY`）：
+* 配對表鍵＝`(browser_context_id, CDP target∕session_id, Fetch.requestId, redirect_hop)`；
+  URL 只是屬性不是身分。上限：256∕context＋4096 全域（sidecar 准入上限，不同於
+  governor 的 `max_waiters_total`），先佔位再 RPC；到頂＝擋＋記，不得洩漏槽位。
+* **daemon 無 `cancel` RPC**：已領證而網路前失敗一律 `complete(error=...)`；不悄悄退預算。
+* lease：條目存活至結帳或 lease 逾時；逾時**先中止瀏覽器 I/O**（中止無效→關 context）
+  再 `complete(error=...)`；中止不了的保留條目並暴露失敗，絕不靜默刪除進行中請求。
+* redirect：每個外發跳以**當前**目的主機重新查表∕領證；跳數上限 5（與 requests 客戶端
+  同）；重複 URL 仍是新請求；route 層 supplied headers 不得沿 redirect 鏈傳遞。
+* **deny 的響應面**：HTTP∕HTTPS 統一走瀏覽器層 fail-closed 錯誤（CDP abort→
+  `requestfailed`）；**不得偽造 429**（會誤觸熔斷），synthetic deny 與真實 origin 4xx
+  在所有稽核∕面板可區分。
 
-| 事件 | 定義 |
+### 13.3 流量類別矩陣（P5 宣稱邊界；實作未驗前一律 blocked 或 out-of-scope）
+
+| 類別 | P5 處置 |
 |---|---|
-| `ANOMALY untagged` | 經 proxy 但無 session tag 的請求 |
-| `ANOMALY unpermitted` | 有 tag、但該請求配不到任何有效 permit∕桶（含在册主機但治理未覆蓋的路徑） |
+| navigation∕subresources∕同 URL 併發∕keep-alive∕HTTP/2 複用 | **supported**（每請求一證，E1 實測配對數＝fixture 實際數） |
+| redirect（含跨協議∕跨網域） | **supported**，逐跳領證（E2）；普通 Playwright `route()` 對整條 redirect 鏈只叫一次 handler，**不得**冒充逐跳閘 |
+| popup 第一發∕iframe∕frames | supported **僅限** CDP adapter 實測捕獲（E3）；捕不到→該類別 blocked |
+| Service Workers | context 級 `service_workers="block"`（SW 會繞 proxy） |
+| WebSocket∕下載∕chunked upload∕協議 Upgrade | **blocked**（fail closed，直至另行實作＋驗收） |
+| page-created workers∕browser-originated requests（更新∕崩潰報送等） | out-of-scope＋**實測不得成流量**（E3 佐證），宣稱僅限受管面 |
+| `APIRequestContext`（Playwright 內建 HTTP 客戶端） | **獨立網路客戶端**——不走 sidecar，必須改走 requests 系 `EgressClient` 受管路徑 |
+| 受管面之外的直連（WebRTC∕QUIC∕未掛 proxy 程式） | 本里程碑外；Chromium 隱含 loopback bypass 與 `disable_non_proxied_udp` 均**不構成**全覆蓋證明（OS 級隔離＝另立里程碑） |
 
-**看不到的（老實寫）**：繞過 proxy 的直連（未掛 proxy 的程式、WebRTC∕QUIC 旁路）、HTTPS 的路徑∕query∕內容。L0 的覆蓋宣稱只到「經 proxy 的連線層」，不吹牛全覆蓋。P5 出口測試需把上面兩類 ANOMALY 在本地 fixture 瀏覽器實際觸發出來。
+### 13.4 ANOMALY∕錯誤邊界（擋∕記矩陣）
+
+| 觀察到的情況 | 網路動作 | 記帳 |
+|---|---|---|
+| proxy 連線缺∕錯∕過期 context 憑證 | 上游連線前拒（407） | `ANOMALY untagged_connect`；無憑證 |
+| 受管請求主機不在域名表 | 網路前中止 | 本地 `DENY_POLICY∕no_bucket_map`（sidecar 本地判定——daemon 的 `acquire(bucket,...)` 不做這事）；不 `acquire` |
+| governor 拒（deny） | 網路前中止 | 正常 `acquire_deny` 稽核；**無** `complete`、**無** ANOMALY |
+| 有程式路徑繞過准入而無效證抵達攔截點 | 網路前中止 | `ANOMALY unpermitted_request`（含 context∕請求元數據），fail closed |
+| 有證請求收到真實 429 | 放行回應並結帳 | `complete(http_status=429)` 恰好一次，熔斷照規 |
+| 有證請求網路失敗∕context 關閉 | 中止∕關閉並結帳 | `complete(error=...)` 恰好一次；daemon 掛→未結∕lease 記錄 |
+| 有效身分的 HTTPS CONNECT | 主機級准入准許≠隧道逐請求已核可 | 不做「已見每個隧道請求」之宣稱 |
+
+**覆蓋宣稱（誠實版）**：L0 對瀏覽器的治理覆蓋＝「受管 context 經認證 proxy＋已驗證
+攔截點的受支援流量類別」。fixture 測試需本地實觸 ANOMALY 兩類＋Chromium
+`<-loopback>` 顯式扣除**僅限受控測試設定檔**，且「fixture 有命中而 proxy 無日誌」
+＝測試失敗。完整驗收閘 E1–E8∕Stage B 修正見審查檔；CI 需釘死 Playwright＋Chromium
+版本並與既有 L0 套件分開跑真瀏覽器案。
