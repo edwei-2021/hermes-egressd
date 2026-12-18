@@ -1,6 +1,9 @@
 [Unit]
 Description=hermes-egressd L0 egress governor
 After=network-online.target
+# 連環崩壞不刷屏重啟（StartLimit* 屬 [Unit] 段）。
+StartLimitIntervalSec=60
+StartLimitBurst=3
 
 [Service]
 Type=simple
@@ -29,9 +32,6 @@ RestartSec=5
 # SuccessExitStatus=2 3 寫反——把非法政策∕狀態損毀當成功會掩蓋故障），
 # 改 RestartPreventExitStatus 讓單元留在可見失敗態等人修；4 告警政策另案。
 RestartPreventExitStatus=2 3
-# 連環崩壞不刷屏重啟
-StartLimitIntervalSec=60
-StartLimitBurst=3
 NoNewPrivileges=true
 ProtectSystem=strict
 ReadWritePaths=/home/kevin/.hermes/logs /run/user

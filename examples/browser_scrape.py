@@ -53,12 +53,14 @@ class _Fixture(BaseHTTPRequestHandler):
 
 
 def chromium_exe() -> str:
+    """playwright 的 sync API 不能在運行的事件迴圈內呼叫（實測報
+    「Please use the Async API instead」）→ 必须在 asyncio.run 之前解析。"""
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
         return p.chromium.executable_path
 
 
-async def run(sock: str, n: int) -> dict:
+async def run(sock: str, n: int, exe: str) -> dict:
     site = ThreadingHTTPServer(("127.0.0.1", 0), _Fixture)
     threading.Thread(target=site.serve_forever, daemon=True).start()
     port = site.server_address[1]
@@ -72,9 +74,10 @@ async def run(sock: str, n: int) -> dict:
     ledger = PairingLedger(gov)
     sidelog: list[tuple] = []
     mb = await ManagedBrowser.launch(
-        BrowserGate(ledger), registry, px_port, executable=chromium_exe(),
+        BrowserGate(ledger), registry, px_port, executable=exe,
         log=lambda ev, **f: sidelog.append((ev, f)))
     try:
+        await mb.new_context("ctx-scrape")    # 先建受管 context（會發憑證），再開頁
         tid = (await mb.new_page("ctx-scrape"))["targetId"]
         errs = []
         for i in range(n):
@@ -105,7 +108,7 @@ def main() -> int:
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
     try:
-        out = asyncio.run(run(a.sock, a.n))
+        out = asyncio.run(run(a.sock, a.n, chromium_exe()))
     except ImportError as e:
         print(f"依賴缺失（playwright/websockets）：{e}", file=sys.stderr)
         return 30

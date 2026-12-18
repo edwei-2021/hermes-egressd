@@ -11,9 +11,15 @@
 [Unit]
 Description=hermes-egressd L0 egress governor (user)
 # 無 network 依賴：daemon 只在 UDS 上做治理，不對外連線（流量在客戶端）。
+# 連環崩壞不刷屏重啟（12-18 實測修正：StartLimit* 屬 [Unit] 段，放 [Service]
+# 会被 systemd 忽略）。
+StartLimitIntervalSec=60
+StartLimitBurst=3
 
 [Service]
 Type=simple
+# 必設：user unit 預設 cwd=$HOME，`python -m egressd` 找不到套件（12-18 實測）。
+WorkingDirectory=/home/kevin/Rebuild202612/hermes-egressd
 RuntimeDirectory=hermes-egressd
 # 絕對路徑（systemd PATH 不含 ~/.local/bin 教訓）；socket 落
 # $XDG_RUNTIME_DIR/hermes-egressd/＝/run/user/1000/hermes-egressd/（tmpfs）。
@@ -36,8 +42,6 @@ Restart=on-failure
 RestartSec=5
 # 2＝政策非法、3＝狀態層∕鎖失敗：留可見失敗態等人修，不自動重啟（§6.7.6）。
 RestartPreventExitStatus=2 3
-StartLimitIntervalSec=60
-StartLimitBurst=3
 # 沙盒指令（ProtectSystem 等）user 級在 WSL 核心不受支援→強設會讓單元起不來；
 # 單機單用戶模型安全邊界在 socket 權限∕政策（SPEC §11），不靠沙盒。
 NoNewPrivileges=true
