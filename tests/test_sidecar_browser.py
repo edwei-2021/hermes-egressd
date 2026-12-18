@@ -156,8 +156,8 @@ def test_e1_pairing_and_settlement(tmp_path):
                 assert r.get("errorText") is None, r
             await asyncio.sleep(0.5)
             st = await state(s)
-            assert st["counters"]["acquired"] == 3, st["counters"]
-            assert st["counters"]["completed"] == 3, st["counters"]
+            assert st["counters"]["acquired"] == 3, (st["counters"], s["pxlog"])
+            assert st["counters"]["completed"] == 3, (st["counters"], s["pxlog"])
             assert st["counters"]["errors"] == 0, st["counters"]
             assert st["concurrency"]["in_use"] == 0
             assert await s["ledger"].snapshot() == {}
@@ -182,7 +182,7 @@ def test_e2_redirect_each_hop_granted(tmp_path):
             assert r.get("errorText") is None, r
             await asyncio.sleep(0.5)
             st = await state(s)
-            assert st["counters"]["acquired"] == 3, st["counters"]  # r1,r2,final
+            assert st["counters"]["acquired"] == 3, (st["counters"], s["pxlog"])  # r1,r2,final
             assert st["counters"]["completed"] == 3
             assert [h for h in HITS if h in ("/r1", "/r2", "/final")] == \
                 ["/r1", "/r2", "/final"]
@@ -212,8 +212,8 @@ def test_e3_popup_first_navigation_captured(tmp_path):
             assert "/pop" in HITS, HITS
             # /page 1 次＋/pop 1 次：popup 第一發有准入（若繞過則 acquired 少 1
             # 且 proxy 端 context 憑證也進不來——未受管第一發根本不會成行）
-            assert st["counters"]["acquired"] == 2, st["counters"]
-            assert st["counters"]["completed"] == 2, st["counters"]
+            assert st["counters"]["acquired"] == 2, (st["counters"], s["pxlog"])
+            assert st["counters"]["completed"] == 2, (st["counters"], s["pxlog"])
         finally:
             await s["cleanup"]()
     with _LOCK:
@@ -281,7 +281,7 @@ def test_e6_lease_expiry_aborts_and_settles_error(tmp_path):
             r = await s["mb"].navigate(tid, url(s, "/slow?d=6"), timeout=8)
             await asyncio.sleep(0.5)
             st = await state(s)
-            assert st["counters"]["acquired"] == 1, st["counters"]
+            assert st["counters"]["acquired"] == 1, (st["counters"], s["pxlog"])
             assert st["counters"]["errors"] >= 1, st["counters"]
             assert st["concurrency"]["in_use"] == 0
             assert await s["ledger"].snapshot() == {}
@@ -335,7 +335,7 @@ def test_e8_per_context_credentials_and_identity(tmp_path):
             await s["mb"].navigate(t2, url(s, "/b"))
             await asyncio.sleep(0.5)
             st = await state(s)
-            assert st["counters"]["acquired"] == 2, st["counters"]
+            assert st["counters"]["acquired"] == 2, (st["counters"], s["pxlog"])
             contexts = {f.get("context") for ev, f in s["pxlog"]
                         if ev == "proxy_http"}
             assert contexts == {"ctxA", "ctxB"}, s["pxlog"]
