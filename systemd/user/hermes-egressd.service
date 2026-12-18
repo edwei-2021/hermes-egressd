@@ -1,0 +1,46 @@
+# hermes-egressd —— L0 出口治理 daemon（本機使用者級正式單元）
+#
+# 安裝（見 docs/DEPLOY.md）：
+#   cp systemd/user/hermes-egressd.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now hermes-egressd
+# 前提：loginctl enable-linger $USER（本機 Linger=yes 已確立，重開機使用者級
+#       服務自動起——B-4 跨重啟驗證的基礎）。
+#
+# 為何 user 級：本機 systemd user manager＋linger 可用（12-18 實測 running）；
+# 單機單用戶模型（SPEC §11），無需 root。
+[Unit]
+Description=hermes-egressd L0 egress governor (user)
+# 無 network 依賴：daemon 只在 UDS 上做治理，不對外連線（流量在客戶端）。
+
+[Service]
+Type=simple
+RuntimeDirectory=hermes-egressd
+# 絕對路徑（systemd PATH 不含 ~/.local/bin 教訓）；socket 落
+# $XDG_RUNTIME_DIR/hermes-egressd/＝/run/user/1000/hermes-egressd/（tmpfs）。
+ExecStart=/home/kevin/Rebuild202612/hermes-egressd/.venv/bin/python -m egressd \
+    --socket ${RUNTIME_DIRECTORY}/egressd.sock \
+    --policy /home/kevin/Rebuild202612/hermes-egressd/policy/buckets.yaml \
+    --audit /home/kevin/.hermes/logs/egressd_audit.jsonl \
+    --state-dir /home/kevin/.hermes/data/egressd/state
+# 關鍵：--state-dir 必須指持久碟。預設 <socket>.state.d 落在 tmpfs ⇒ 重開機
+# 狀態全丢＝B-4「重放無損」不可能成立（12-18 部署盤點發現的坑）。
+#
+# 停止紀律（§6.7.6）：__main__ 不接 SIGTERM——停止一律 ExecStop 走管理面
+# shutdown RPC 等到行程真正退出（跳過裸 signal，否則快照∕截斷紀律被跳過）。
+ExecStop=/home/kevin/Rebuild202612/hermes-egressd/.venv/bin/python \
+    /home/kevin/Rebuild202612/hermes-egressd/scripts/admin_shutdown.py \
+    --admin-socket ${RUNTIME_DIRECTORY}/egressd.sock.admin --timeout 8
+# 排空 2 秒＋RPC∕退出餘量
+TimeoutStopSec=10
+Restart=on-failure
+RestartSec=5
+# 2＝政策非法、3＝狀態層∕鎖失敗：留可見失敗態等人修，不自動重啟（§6.7.6）。
+RestartPreventExitStatus=2 3
+StartLimitIntervalSec=60
+StartLimitBurst=3
+# 沙盒指令（ProtectSystem 等）user 級在 WSL 核心不受支援→強設會讓單元起不來；
+# 單機單用戶模型安全邊界在 socket 權限∕政策（SPEC §11），不靠沙盒。
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

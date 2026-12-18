@@ -1,0 +1,106 @@
+# ============================================================================
+# 正式政策（本機部署用）。依據 SPEC §6.7.6／§11；每數字附推導（Ed 12-13 標準）。
+# 基線事實取自舊鏈實測與封鎖教訓；L4 域接線時再提政策 PR 細調。
+# 嚴禁密鑰∕個資：需要 token 的站只寫環境變數名稱，由抓取端自讀（SPEC §11）。
+# 比對語意（egressd_client.infer_bucket 實證）：精確主機 > `*.母域` 萬用字元，
+# 萬用字元取最長後綴；未在册主機 → 客戶端 fail-closed（no_bucket_map，不外出）。
+# ============================================================================
+version: 1
+lease_s: 120                     # 預設租約＝SPEC §5 正典（真瀏覽器含人工等待時用桶級 lease_s 覆寫）
+
+breaker:                         # 全域熔斷預設（Ed 12-13 定案：6h 起跳、48h 到頂等人工）
+  window_s: 60
+  trip_count: 2                  # 60 秒內 2 次封锁級錯誤即斷＝591 連 5 次被封根因的保守化
+  base_s: 21600                  # 6h：被鎖後短時間重碰只會延長封鎖期
+  max_s: 172800                  # 48h 到頂後等人工，不無限自動重試
+  jitter: 0.2
+
+buckets:
+  smoke_loopback:                # B-3 煙測路徑（127.0.0.1∕localhost）
+    rate_per_min: 6000
+    burst: 100
+    concurrency: 8
+    daily: 200000
+    # 推導：只對 loopback 生效（域名冊只登記 127.0.0.1/localhost），物理上到不了
+    # 任何外站，高值不構成對外額度；SPEC §13.6 要求瀏覽器政策需有此桶。
+  b591:                          # 591 房屋網（sale/rent/land/bff-house 全子站）
+    rate_per_min: 10
+    burst: 4
+    concurrency: 2
+    daily: 5000
+    protected: true              # 連 5 次被封過的元凶站（L0 誕生原因），人工確認才解
+    # 推導：舊鏈序列∕頁間 3–8s 隨機間隔 ⇒ 瞬時上限 ~7.5–20 筆/分；取半 10/分留
+    # 反爬餘裕。併發≤2＝封锁教訓。日額 5000：5A 單站全重掃 ≈3–4k 筆（1127 頁＋
+    # 細節∕API），留 ~25% 餘裕。
+  bsinyi:                        # 信義房屋（Ed 11-19 雙源正典的第二源）
+    rate_per_min: 10
+    burst: 3
+    concurrency: 2
+    daily: 3000
+    protected: true              # 斷供＝雙源驗證失效，必須人工處置
+    # 推導：舊鏈每日池掃高峰 ≈10 筆/分（80 頁級＋細節）；日額 3000＝全重掃 ~2k ∕
+    # 留 50% 餘裕。
+  bauction:                      # 司法院法拍系 (judicial.gov.tw 全子站)
+    rate_per_min: 6
+    burst: 3
+    concurrency: 1
+    daily: 1000
+    protected: true              # 看門狗中斷會漏拍定/承受通知（1108/1114 系列）
+    # 推導：舊鏈 4 支看門狗、每日 2 輪 × ~100 筆＝日額 ~400；3 倍餘裕 1000。
+    # 官方查詢站容量敏感 ⇒ 併發 1。
+  bmoj:                          # 法務部行政執行署∕資產促銷中心 (moi.gov.tw)
+    rate_per_min: 6
+    burst: 2
+    concurrency: 1
+    daily: 400
+    protected: true
+    # 推導：tpkonsale 類標的清單輪詢量小（每日 1–2 輪 ≤200 筆），留一倍餘裕。
+  bgov_open:                     # 國土登記∕實價資料下載（精確主機優先於 bmoj 萬用字元）
+    rate_per_min: 20
+    burst: 4
+    concurrency: 2
+    daily: 500
+    # 推導：seasonal 檔案下載（lvr CSV/ZIP），單檔一請求＋重試餘裕；開放資料站，
+    # 不設 protected（斷了是資料延遲、非帳號風險）。
+  bnominatim:                    # OSM Nominatim 地理編碼
+    rate_per_min: 50
+    burst: 2
+    concurrency: 1
+    daily: 20000
+    # 推導：OSMF 使用政策明文 ≤1 req/s ⇒ 60/分是硬上限，取 50 留 17% 餘裕；
+    # 併發 1 同政策。日額以舊鏈 geocode 池化後峰值放大 4 倍仍不超。
+  boverpass:                     # OSM Overpass API
+    rate_per_min: 6
+    burst: 2
+    concurrency: 1
+    daily: 500
+    # 推導：社群約定併發 ≤2∕避峰；我方門牌∕巷子查詢單發重查詢（重查詢靠快取、
+    # 不靠頻率）。10 秒級查詢 ⇒ 6/分已是上限感。
+  bphoton:                       # Komoot Photon geocoder（overpass/nominatim 備援）
+    rate_per_min: 30
+    burst: 2
+    concurrency: 1
+    daily: 5000
+    # 推導：公共 instance 無 SLA ⇒ 保守 30/分；僅備援路徑使用，正常佔比 <5%。
+  bsearch:                       # DuckDuckGo HTML 端點（公司∕站點背景調研）
+    rate_per_min: 4
+    burst: 2
+    concurrency: 1
+    daily: 300
+    protected: true              # 反爬敏感引擎，被封＝研究面全斷
+    # 推導：research 用途低頻（每日 ≤100 查）；2 倍餘裕 300。
+
+domains:
+  127.0.0.1: smoke_loopback
+  localhost: smoke_loopback
+  "*.591.com.tw": b591           # sale/rent/land/bff-house（舊鏈 Task3 實證子站）
+  "*.sinyi.com.tw": bsinyi
+  "*.judicial.gov.tw": bauction
+  "*.moi.gov.tw": bmoj           # tpkonsale.moj.gov.tw 等
+  lvr.land.moi.gov.tw: bgov_open # 精確比對優先（infer_bucket 實證），資料下載獨立額度
+  nominatim.openstreetmap.org: bnominatim
+  overpass-api.de: boverpass
+  photon.komoot.io: bphoton
+  html.duckduckgo.com: bsearch
+# 全域閘（H1-05）本檔「不啟用」：SPEC §6.7.8 部署順序＝客戶端全量→狀態遷移→
+# 以 experimental 速率啟用閘；本機 l0.2 客戶端尚未全量鋪，先不啟用。

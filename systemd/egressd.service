@@ -9,7 +9,11 @@ RuntimeDirectory=hermes-egressd
 ExecStart=/home/kevin/Rebuild202612/hermes-egressd/.venv/bin/python -m egressd \
     --socket ${RUNTIME_DIRECTORY}/egressd.sock \
     --policy /home/kevin/Rebuild202612/hermes-egressd/policy/buckets.yaml \
-    --audit /home/kevin/.hermes/logs/egressd_audit.jsonl
+    --audit /home/kevin/.hermes/logs/egressd_audit.jsonl \
+    --state-dir /home/kevin/.hermes/data/egressd/state
+# --state-dir 必指持久碟：預設 <socket>.state.d 在 tmpfs，重開機狀態全丢，
+# 違反 §6.7.7 重放紀律（12-18 部署盤點修正）。本機實裝走 systemd/user/ 版。
+
 # 停止紀律（§6.7.6，12-17 外部審查修正）：__main__ 只接 KeyboardInterrupt、
 # 不接 SIGTERM——ExecStop 必須同步走管理面 shutdown RPC 等到行程真正退出，
 # systemd 不得以裸 signal 停止本服務（會跳過快照∕日誌截斷紀律）。
