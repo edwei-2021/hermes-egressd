@@ -15,9 +15,13 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=7"]
+# L0-2（12-18 外部覆核）：釘版＝發布閘的一部分。playwright 的版號在內部
+# 釘死 Chromium build（1.66.0 → chromium-1259），CI `playwright install
+# chromium` 取到的就是該 build；換版必須走 commit，禁止漂移到 latest。
+browser = ["playwright==1.66.0", "websockets==17.4"]
 
 [tool.setuptools]
-packages = ["egressd"]
+packages = ["egressd", "egressd_sidecar"]
 py-modules = ["egressd_client"]
 
 [tool.setuptools.dynamic]

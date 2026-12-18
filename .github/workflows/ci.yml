@@ -18,9 +18,35 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
       - name: Import check
-        run: python -c "import egressd, egressd_client; print(egressd.__version__, egressd.INTERFACE_VERSION)"
+        run: python -c "import egressd, egressd_client, egressd_sidecar; print(egressd.__version__, egressd.INTERFACE_VERSION)"
       - name: Tests (all traffic stays on 127.0.0.1 fixtures)
         # 護欄：本機全量 <4 分鐘；runner 異常拖慢時 10 分鐘快速失敗重跑，
         # 不讓單一步驟靜默卡 40 分鐘（2026-12-17 兩度 runner 假卡事件）。
         timeout-minutes: 10
         run: python -m pytest tests -q
+  # L0-2 發布閘（12-18 外部覆核）：browser job 用釘版 playwright/Chromium
+  # 真跑 E1–E8；收集證據由 tools/check_browser_evidence.py 硬斷言——
+  # 靜默 skip 在這裡是紅燈，不是綠燈。
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install (pinned browser extra)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,browser]"
+      - name: Install pinned Chromium (build pinned inside playwright 1.66.0)
+        run: python -m playwright install --with-deps chromium
+      - name: E1–E8 must be collected
+        run: |
+          python -m pytest tests/test_sidecar_browser.py --collect-only -q > collect.txt
+          python tools/check_browser_evidence.py --collect collect.txt
+      - name: E1–E8 acceptance (real Chromium, all traffic on 127.0.0.1)
+        run: python -m pytest tests/test_sidecar_browser.py -v --junit-xml=browser.xml
+      - name: Evidence gate (8 executed, zero skipped, zero failures)
+        if: always()
+        run: python tools/check_browser_evidence.py --junit browser.xml
