@@ -122,9 +122,8 @@ class EgressClient:
         # 每次都向 daemon 取最新域名冊（政策熱重載即時生效，H0-03；走資料面 domains 方法）
         return self._rpc("domains", {})["domains"]
 
-    def infer_bucket(self, url: str) -> str:
-        host = (urlparse(url).hostname or "").lower()
-        domains = self._load_domains()
+    @staticmethod
+    def _match(domains: dict, host: str):
         if host in domains:
             return domains[host]
         best = None
@@ -134,9 +133,46 @@ class EgressClient:
                 if host.endswith("." + suf) or host == suf:
                     if best is None or len(suf) > len(best[0]):
                         best = (suf, bucket)
-        if best:
-            return best[1]
-        raise EgressPolicy("no_bucket_map", f"{host!r} 不在域名冊，拒絕發出請求")
+        return best[1] if best else None
+
+    def infer_bucket(self, url: str) -> str:
+        host = (urlparse(url).hostname or "").lower()
+        domains = self._load_domains()
+        mapped = self._match(domains, host)
+        if mapped is None:
+            raise EgressPolicy("no_bucket_map", f"{host!r} 不在域名冊，拒絕發出請求")
+        return mapped
+
+    def _gate(self, url: str, bucket: str | None) -> tuple[str, str]:
+        """L0-1 嚴格域閘（12-18 外部覆核）：只要域名冊非空，host 必須在冊
+        且與桶相符——`infer_bucket=False` 不再能繞過域名冊，它只表示
+        「不代为推桶」。空域名冊＝政策無域限制（H1 一致性 fixtures 語意），
+        明示 bucket 通行。域名冊讀不成＝無法確認域：零位元組發出，
+        fail-closed 掛 UNCERTAIN（§6.7.8 同族，寧可不做，不可越界）。
+        回 (桶, host)；host 一律隨 acquire 送 daemon 做第二道閘。"""
+        host = (urlparse(url).hostname or "").lower()
+        if bucket is None and not self.auto_bucket:
+            raise EgressPolicy("no_bucket", "infer_bucket=False 時必須明示 bucket")
+        try:
+            domains = self._load_domains()
+        except (OSError, EgressPolicy) as e:
+            raise EgressAcquireUncertain(
+                "acquire_uncertain",
+                f"域名冊查驗未完成，不得發出請求：{e}") from e
+        mapped = self._match(domains, host)
+        if bucket is None:
+            if mapped is None:
+                raise EgressPolicy("no_bucket_map", f"{host!r} 不在域名冊，拒絕發出請求")
+            return mapped, host
+        if domains:
+            if mapped is None:
+                raise EgressPolicy("no_bucket_map",
+                                   f"{host!r} 不在域名冊，拒絕發出請求")
+            if mapped != bucket:
+                raise EgressPolicy("bucket_mismatch",
+                                   f"域名冊把 {host!r} 映射到桶 {mapped!r}，"
+                                   f"與明示 bucket={bucket!r} 不符")
+        return bucket, host
 
     # ---------- 主流程 ----------
     MAX_REDIRECTS = 5
@@ -144,27 +180,21 @@ class EgressClient:
     def request(self, method: str, url: str, bucket: str | None = None,
                 op: str | None = None, timeout_s: float = 0.0,
                 trace_id: str | None = None, **kwargs) -> requests.Response:
-        # 域名綁定驗證：明示 bucket 也不能繞過域名冊（H0-03）
-        if bucket is not None and self.auto_bucket:
-            mapped = self.infer_bucket(url)
-            if mapped != bucket:
-                raise EgressPolicy("bucket_mismatch",
-                                   f"域名冊把 {url!r} 映射到桶 {mapped!r}，"
-                                   f"與明示 bucket={bucket!r} 不符")
-        elif bucket is None:
-            if not self.auto_bucket:
-                raise EgressPolicy("no_bucket", "infer_bucket=False 時必須明示 bucket")
-            bucket = self.infer_bucket(url)
+        # 域名綁定驗證（L0-1 起為嚴格域閘）：明示 bucket 也不能繞過域名冊；
+        # 每一跳都重新過閘（見迴圈），未註冊主機零位元組發出
+        bucket, _ = self._gate(url, bucket)
         op = op or method.lower()
         tid = trace_id or self.default_trace_id
         kwargs.pop("allow_redirects", None)     # 重定向一律由本客戶端逐跳掌控
         rpc_to = max(self.rpc_timeout_s, timeout_s + 10.0)   # RPC 不得比請求先逾時（H1-04）
         hops = 0
         while True:
-            # 每一跳都用「當下 URL」重新定桶→領證；未註冊的主機發不出請求
-            hop_bucket = self.infer_bucket(url) if self.auto_bucket else bucket
+            # 每一跳用「當下 URL」重新過閘→領證（明示桶時仍驗域，不自動推桶）
+            hop_bucket, hop_host = self._gate(
+                url, None if self.auto_bucket else bucket)
             res = self._rpc("acquire", {"bucket": hop_bucket, "op": op,
-                                        "timeout_s": timeout_s, "trace_id": tid},
+                                        "timeout_s": timeout_s, "trace_id": tid,
+                                        "host": hop_host},
                             timeout=rpc_to)
             if "deny" in res:
                 d = res["deny"]

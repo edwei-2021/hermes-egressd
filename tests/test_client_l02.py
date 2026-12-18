@@ -33,8 +33,8 @@ def test_denymap_l02_full():
 def test_acquire_uncertain_no_http(daemon, site):
     """daemon 失聯→acquire 丟 EgressAcquireUncertain、站方零流量、不自動重試。"""
     daemon.kill9()
-    # infer_bucket=False：跳過域名冊（唯讀查詢失敗不屬「領證未確定」），
-    # 直打 acquire 驗證第五類例外
+    # L0-1 起 infer_bucket=False 不再跳過域名冊：域名冊查驗失敗即 fail-closed
+    # 掛 UNCERTAIN、零位元組發出（與領證未確定同族語意，§6.7.8）
     c = EgressClient(daemon.sock, infer_bucket=False)
     with pytest.raises(EgressAcquireUncertain) as ei:
         c.get(site.url("/ok"), bucket="fixture")

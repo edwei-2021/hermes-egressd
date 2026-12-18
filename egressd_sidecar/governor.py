@@ -100,12 +100,15 @@ class UnixGovernor:
         raise GovernorDenied("no_bucket_map")
 
     async def acquire(self, bucket: str, op: str, trace_id: str,
-                      timeout_s: float = 0.0) -> Grant:
+                      timeout_s: float = 0.0,
+                      host: str | None = None) -> Grant:
         timeout = max(self.rpc_timeout_s, timeout_s + 10)
+        params = {"bucket": bucket, "op": op,
+                  "trace_id": trace_id, "timeout_s": timeout_s}
+        if host:
+            params["host"] = host      # L0-1：daemon 第二道域閘（12-18）
         try:
-            result = await self._rpc("acquire", {"bucket": bucket, "op": op,
-                                                "trace_id": trace_id,
-                                                "timeout_s": timeout_s}, timeout)
+            result = await self._rpc("acquire", params, timeout)
             if "deny" in result:
                 deny = result["deny"]
                 raise GovernorDenied(str(deny["reason"]), deny.get("retry_after_s"))

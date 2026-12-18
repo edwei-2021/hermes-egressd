@@ -276,7 +276,7 @@ class Daemon:
             return g.acquire(params.get("bucket"), params.get("op"),
                              params.get("timeout",
                                         params.get("timeout_s", 0)),
-                             params.get("trace_id"))
+                             params.get("trace_id"), params.get("host"))
         if method == "complete":
             return g.complete(params.get("permit_id"), params.get("outcome"),
                               params.get("error"))

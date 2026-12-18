@@ -11,6 +11,7 @@ import asyncio
 import time
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Hashable
+from urllib.parse import urlparse
 
 from .governor import Grant, UnixGovernor
 
@@ -65,7 +66,10 @@ class PairingLedger:
 
         async def perform():
             bucket = await self.gov.bucket_for(url)
-            return await self.gov.acquire(bucket, op, str(key), timeout_s)
+            # L0-1（12-18）：目的地 host 隨領證送 daemon 做第二道域閘
+            host = (urlparse(url).hostname or "").lower() or None
+            return await self.gov.acquire(bucket, op, str(key), timeout_s,
+                                          host=host)
 
         started = self.clock()
         task = asyncio.create_task(perform())

@@ -31,6 +31,21 @@ from .statestore import (NullStore, StateError, StateStore,          # noqa: F40
                          EV_ACQ, EV_BRK, EV_CMP, EV_DEN, EV_LXP, EV_THR)
 
 
+def _match_domain(domains: dict, host: str) -> str | None:
+    """域名冊最長後綴比對（與客戶端∕governor 同語意）：完全相符優先，
+    否則 *.父域取最長。回桶名或 None（L0-1，12-18）。"""
+    if host in domains:
+        return domains[host]
+    best: tuple[int, str] | None = None
+    for pattern, bucket in domains.items():
+        if isinstance(pattern, str) and pattern.startswith("*."):
+            suf = pattern[2:]
+            if host == suf or host.endswith("." + suf):
+                if best is None or len(suf) > best[0]:
+                    best = (len(suf), str(bucket))
+    return best[1] if best else None
+
+
 class RpcError(Exception):
     def __init__(self, cls: str, code: str, message: str):
         super().__init__(message)
@@ -444,7 +459,7 @@ class Governor:
 
     # ---------- 核心：acquire ----------
     def acquire(self, bucket: str, op: str, timeout_s: float = 0.0,
-                trace_id: str | None = None) -> dict:
+                trace_id: str | None = None, host: str | None = None) -> dict:
         if not isinstance(bucket, str):
             raise RpcError("DENY_POLICY", "bad_params", "bucket 需為字串")
         if op is not None and not isinstance(op, str):
@@ -457,6 +472,26 @@ class Governor:
         if trace_id is not None and not isinstance(trace_id, str):
             raise RpcError("DENY_POLICY", "bad_params", "trace_id 需為字串或 None")
         self.reload_if_changed()
+        # L0-1（12-18 外部覆核）：域名冊非空＝強制域。客戶端（唯一管道道）
+        # 在本地硬閘；daemon 為防衛縱深——凡領證自報 host，host 必須在冊且
+        # 映射到所請求的桶。不附 host 的 acquire 是內部 API 相容路徑（同 uid
+        # 的本地進程本就能繞道直連，硬拒只誤傷排程∕測試，換不来安全）；
+        # 嚴格性由客戶端∕governor 層保證（SPEC §9，單機單使用者威脅模型）。
+        if isinstance(host, str):
+            host = host.lower().strip() or None
+        elif host is not None:
+            raise RpcError("DENY_POLICY", "bad_params", "host 需為字串或 None")
+        with self._lock:
+            domains = dict(self.policy.get("domains") or {})
+        if domains and host:
+            mapped = _match_domain(domains, host)
+            if mapped is None:
+                raise RpcError("DENY_POLICY", "host_not_allowlisted",
+                               f"{host!r} 不在域名冊，拒絕領證")
+            if mapped != bucket:
+                raise RpcError("DENY_POLICY", "host_bucket_mismatch",
+                               f"域名冊把 {host!r} 映射到 {mapped!r}，"
+                               f"與請求桶 {bucket!r} 不符")
         now0 = self._now()
         deadline = now0 + timeout_s
         with self.cond:

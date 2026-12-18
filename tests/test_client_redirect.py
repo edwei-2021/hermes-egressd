@@ -150,6 +150,8 @@ def test_complete_rpc_failure_raises_egress_complete(monkeypatch):
     c = EgressClient("/nonexistent/socket", infer_bucket=False)
 
     def fake_rpc(method, params, timeout=None):
+        if method == "domains":
+            return {"domains": {"127.0.0.1": "b"}}
         if method == "acquire":
             return {"permit": {"permit_id": "p-fake"}}
         if method == "complete":
