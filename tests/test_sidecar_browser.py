@@ -139,6 +139,22 @@ def state(stack, bucket="fixture"):
     return stack["gov"]._rpc("state", {"bucket": bucket}, 15)
 
 
+
+async def settle_state(stack, bucket="fixture", timeout=15.0):
+    """取狀態前等租約全部結算。
+
+    慢速 runner 上，最後一個響應回完、連線收斂需要多幾秒；
+    等待有上限，逾時仍未平衡＝真洩漏，照紅。"""
+    deadline = time.monotonic() + timeout
+    while True:
+        st = await state(stack, bucket)
+        if st["counters"]["acquired"] == st["counters"]["completed"]:
+            return st
+        if time.monotonic() >= deadline:
+            return st
+        await asyncio.sleep(0.25)
+
+
 def url(stack, path):
     return f"http://127.0.0.1:{stack['site_port']}{path}"
 
@@ -155,7 +171,7 @@ def test_e1_pairing_and_settlement(tmp_path):
                 r = await s["mb"].navigate(tid, url(s, f"/x{i}"))
                 assert r.get("errorText") is None, r
             await asyncio.sleep(0.5)
-            st = await state(s)
+            st = await settle_state(s)
             # 每個經過代理的連線恰一次領證、全部結算、ledger 歸零（I3/I6）。
             # CI 瀏覽器的背景流量（favicon、407 認證探測後重試…）同樣被治理，
             # 故全域計數以「逐連領證等式＋≥目標數」驗；目標路徑的恰好一次由 HITS 釘死。
@@ -185,7 +201,7 @@ def test_e2_redirect_each_hop_granted(tmp_path):
             r = await s["mb"].navigate(tid, url(s, "/r1"))
             assert r.get("errorText") is None, r
             await asyncio.sleep(0.5)
-            st = await state(s)
+            st = await settle_state(s)
             # 每個經過代理的連線恰一次領證、全部結算、ledger 歸零（I3/I6）。
             # CI 瀏覽器的背景流量（favicon、407 認證探測後重試…）同樣被治理，
             # 故全域計數以「逐連領證等式＋≥目標數」驗；目標路徑的恰好一次由 HITS 釘死。
@@ -217,7 +233,7 @@ def test_e3_popup_first_navigation_captured(tmp_path):
                                     {"expression": "window.open('/pop')"},
                                     session_id=sid)
             await asyncio.sleep(1.5)
-            st = await state(s)
+            st = await settle_state(s)
             assert "/pop" in HITS, HITS
             # /page 1 次＋/pop 1 次：popup 第一發有准入（若繞過則 acquired 少 1
             # 且 proxy 端 context 憑證也進不來——未受管第一發根本不會成行）
@@ -347,7 +363,7 @@ def test_e8_per_context_credentials_and_identity(tmp_path):
             await s["mb"].navigate(t1, url(s, "/a"))
             await s["mb"].navigate(t2, url(s, "/b"))
             await asyncio.sleep(0.5)
-            st = await state(s)
+            st = await settle_state(s)
             # 每個經過代理的連線恰一次領證、全部結算、ledger 歸零（I3/I6）。
             # CI 瀏覽器的背景流量（favicon、407 認證探測後重試…）同樣被治理，
             # 故全域計數以「逐連領證等式＋≥目標數」驗；目標路徑的恰好一次由 HITS 釘死。
