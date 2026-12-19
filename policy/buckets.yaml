@@ -48,6 +48,13 @@ buckets:
     protected: true              # 看門狗中斷會漏拍定/承受通知（1108/1114 系列）
     # 推導：舊鏈 4 支看門狗、每日 2 輪 × ~100 筆＝日額 ~400；3 倍餘裕 1000。
     # 官方查詢站容量敏感 ⇒ 併發 1。
+  b_auct3p:                      # 法拍第三方轉正站（toestate/treelazy，L4 12-19 接線）
+    rate_per_min: 6
+    burst: 3
+    concurrency: 1
+    daily: 300
+    # 推導：清單 22 縣市 × 每日 1 輪＋詳情補充 ≤150/日，2 倍餘裕 300；
+    # 與 bauction 分開＝第三方偶發 403 不得熔斷官方 protected 線。
   bmoj:                          # 法務部行政執行署∕資產促銷中心 (moi.gov.tw)
     rate_per_min: 6
     burst: 2
@@ -96,8 +103,14 @@ domains:
   "*.591.com.tw": b591           # sale/rent/land/bff-house（舊鏈 Task3 實證子站）
   "*.sinyi.com.tw": bsinyi
   "*.judicial.gov.tw": bauction
+  toestate.tw: b_auct3p          # 法拍轉正源（舊管線正典，12-19 接線）
+  www.toestate.tw: b_auct3p
+  treelazy.com: b_auct3p         # 純路徑清單頁（robots 僅禁帶參 URL）
+  www.treelazy.com: b_auct3p
   "*.moi.gov.tw": bmoj           # tpkonsale.moj.gov.tw 等
   lvr.land.moi.gov.tw: bgov_open # 精確比對優先（infer_bucket 實證），資料下載獨立額度
+  plvr.land.moi.gov.tw: bgov_open # season zip 下載正源（DownloadSeason，Ed 11-04 池正典）
+  data.gov.tw: bgov_open          # 政府資料開放平台（法拍 22892/22893 官方線）
   nominatim.openstreetmap.org: bnominatim
   overpass-api.de: boverpass
   photon.komoot.io: bphoton
