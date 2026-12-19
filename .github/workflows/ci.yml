@@ -25,7 +25,7 @@ jobs:
         timeout-minutes: 10
         run: python -m pytest tests -q
   # L0-2 發布閘（12-18 外部覆核）：browser job 用釘版 playwright/Chromium
-  # 真跑 E1–E8；收集證據由 tools/check_browser_evidence.py 硬斷言——
+  # 真跑 E1–E10；收集證據由 tools/check_browser_evidence.py 硬斷言——
   # 靜默 skip 在這裡是紅燈，不是綠燈。
   browser:
     runs-on: ubuntu-latest
@@ -41,11 +41,11 @@ jobs:
           pip install -e ".[dev,browser]"
       - name: Install pinned Chromium (build pinned inside playwright 1.66.0)
         run: python -m playwright install --with-deps chromium
-      - name: E1–E8 must be collected
+      - name: E1–E10 must be collected
         run: |
           python -m pytest tests/test_sidecar_browser.py --collect-only -q > collect.txt
           python tools/check_browser_evidence.py --collect collect.txt
-      - name: E1–E8 acceptance (real Chromium, all traffic on 127.0.0.1)
+      - name: E1–E10 acceptance (real Chromium, all traffic on 127.0.0.1)
         run: python -m pytest tests/test_sidecar_browser.py -v --junit-xml=browser.xml
       - name: Evidence gate (8 executed, zero skipped, zero failures)
         if: always()
