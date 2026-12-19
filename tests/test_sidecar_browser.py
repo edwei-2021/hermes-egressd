@@ -90,6 +90,10 @@ class Site(BaseHTTPRequestHandler):
             return self._send(200, b"slow done")
         if path == "/page":
             return self._send(200, b"<html><body>page</body></html>")
+        if path == "/hangpage":
+            # E9：載入事件會等圖片 → navigate 逾時時圖片請求仍在途（in-flight）
+            return self._send(
+                200, b'<html><body><img src="/slow?d=8"></body></html>')
         return self._send(200, b"ok")
 
 
@@ -381,4 +385,48 @@ def test_e8_per_context_credentials_and_identity(tmp_path):
             await s["cleanup"]()
     with _LOCK:
         HITS.clear()
+    asyncio.run(main())
+
+
+# ------------------------------ E9（12-20 實測回歸）------------------------
+
+def test_e9_close_settles_inflight_no_violation(tmp_path):
+    """程式結束時仍有 in-flight 請求：close 必須就地結算，不得留給
+    lease 回收把正常關閉記成 violations（實測漏洞：favicon → +2）。"""
+    async def main():
+        s = await build_stack(tmp_path)
+        try:
+            tid = await open_page(s)
+            r = await s["mb"].navigate(tid, url(s, "/hangpage"), timeout=1.0)
+            assert r.get("errorText") == "wait_timeout", r
+            await asyncio.sleep(0.5)               # 讓圖片請求確定領到證
+            st0 = await state(s)
+            assert st0["counters"]["acquired"] > st0["counters"]["completed"], st0
+            await s["mb"].close()
+            st = await settle_state(s, timeout=8.0)
+            assert st["violations"] == 0, st
+            assert st["concurrency"]["in_use"] == 0, st
+            assert await s["ledger"].snapshot() in ({}, []), await s["ledger"].snapshot()
+        finally:
+            await s["cleanup"]()                   # close 冪等，可重複
+    asyncio.run(main())
+
+
+# ------------------------------ E10 ---------------------------------------
+
+def test_e10_evaluate_value_and_js_error(tmp_path):
+    """evaluate：回傳可序列化值；JS 拋錯必須raise，不得吞成 None。"""
+    async def main():
+        s = await build_stack(tmp_path)
+        try:
+            tid = await open_page(s)
+            await s["mb"].navigate(tid, url(s, "/page"))
+            assert await s["mb"].evaluate(tid, "document.body.textContent") == "page"
+            try:
+                await s["mb"].evaluate(tid, "throw new Error('boom')")
+                raise AssertionError("JS 例外必須raise")
+            except RuntimeError as e:
+                assert "js_exception" in str(e), e
+        finally:
+            await s["cleanup"]()
     asyncio.run(main())

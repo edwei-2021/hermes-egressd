@@ -79,23 +79,32 @@ async def run(sock: str, n: int, exe: str) -> dict:
     try:
         await mb.new_context("ctx-scrape")    # 先建受管 context（會發憑證），再開頁
         tid = (await mb.new_page("ctx-scrape"))["targetId"]
+        v0 = (await gov._rpc("state", {"bucket": "smoke_loopback"},
+                             15))["violations"]   # 基線：本輪不得新增違規
         errs = []
         for i in range(n):
             r = await mb.navigate(tid, f"http://127.0.0.1:{port}/x{i}")
             if r.get("errorText"):
                 errs.append(r["errorText"])
+        title = await mb.evaluate(tid, "document.title")
         await asyncio.sleep(0.5)              # 讓結算事件收口
+        # 12-20 紀律（政策§瀏覽器出口 3）：先收尾再驗收——close 就地結算
+        # 在途請求；驗 state 讀在 close 之後，否則把合法 in-flight 誤判洩漏。
+        await mb.close()
+        await asyncio.sleep(0.5)
         st = await gov._rpc("state", {"bucket": "smoke_loopback"}, 15)
         return {"path": "browser", "navigated": n, "nav_errors": errs,
+                "title": title,
                 "fixture_hits": len([h for h in HITS if h.startswith("/x")]),
                 "acquired": st["counters"]["acquired"],
                 "completed": st["counters"]["completed"],
                 "in_use": st["concurrency"]["in_use"],
+                "violations_new": st["violations"] - v0,
                 "ledger_open": len(await ledger.snapshot()),
                 "proxy_events": [ev for ev, _ in pxlog][:8],
                 "sidecar_events": [ev for ev, _ in sidelog][:8]}
     finally:
-        await mb.close()
+        await mb.close()                      # 冪等
         await proxy.close()
         site.shutdown()
         site.server_close()
@@ -113,7 +122,8 @@ def main() -> int:
         print(f"依賴缺失（playwright/websockets）：{e}", file=sys.stderr)
         return 30
     ok = (out["nav_errors"] == [] and out["fixture_hits"] == out["navigated"]
-          and out["ledger_open"] == 0 and out["in_use"] == 0)
+          and out["ledger_open"] == 0 and out["in_use"] == 0
+          and out["violations_new"] == 0)
     out["ok"] = ok
     print(json.dumps(out, ensure_ascii=False) if a.json else out)
     return 0 if ok else 31
