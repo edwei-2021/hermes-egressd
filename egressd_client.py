@@ -186,6 +186,14 @@ class EgressClient:
         op = op or method.lower()
         tid = trace_id or self.default_trace_id
         kwargs.pop("allow_redirects", None)     # 重定向一律由本客戶端逐跳掌控
+        # 12-20 實測漏洞：真站 TCP 連上但不回包 → requests 無限等 → 呼叫端
+        # 死鎖＋permit 掛到 lease 逾期（受保護桶被誤記 violations）。預設
+        # (connect 10s, read 60s)；呼叫端可明示覆蓋 read，但不得為無限。
+        t = kwargs.get("timeout")
+        if t is None:
+            kwargs["timeout"] = (10.0, 60.0)
+        elif isinstance(t, (int, float)):
+            kwargs["timeout"] = (10.0, float(t))
         rpc_to = max(self.rpc_timeout_s, timeout_s + 10.0)   # RPC 不得比請求先逾時（H1-04）
         hops = 0
         while True:
