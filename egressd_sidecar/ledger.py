@@ -115,6 +115,12 @@ class PairingLedger:
                 raise PairingError("lease_expired_before_continue")
             entry.state = "IN_FLIGHT"
 
+    async def open_granted_keys(self) -> list:
+        """仍握有有效許可證、尚未結算的請求 key（收尾用）。"""
+        async with self._lock:
+            return [k for k, e in self._entries.items()
+                    if e.grant is not None and e.terminal is None]
+
     async def settle(self, key: Hashable, *, status: int | None = None,
                      error: str | None = None) -> None:
         if (status is None) == (error is None):

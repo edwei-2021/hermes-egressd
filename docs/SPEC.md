@@ -536,6 +536,16 @@ permit 的請求一律**在目的站 I/O 之前失敗**。每張證**恰好結�
 觀察點阻擋；受管面之外的直連（WebRTC∕QUIC∕未掛 proxy 的程式）在本里程碑宣稱之外，
 需另立 OS 級網路隔離∕監控里程碑才能主張更強覆蓋。
 
+**補條（12-20，Ed 定案「補進 L0 政策」）——瀏覽器出口紀律**：
+* L4 以上**禁止**在本契約之外使用瀏覽器（裸 playwright∕未掛 proxy 的 launch＝繞道，
+  政策上與 `policy/buckets.yaml` §瀏覽器出口紀律同文禁止；依賴不可用須源隔離，不得降級直連）。
+* 受管瀏覽器渲染流量與 HTTP 出口**同域名冊∕同桶∕同熔斷∕同每日額度**，渲染不豁免。
+* 收尾紀律：程式結束前必經 `ManagedBrowser.close()` 就地結算在途請求
+  （12-20 實測：favicon∕interception-job 未收口 → daemon lease 回收誤記 violations，
+  在 `breaker.trip_count=2` 下兩次誤記即可誤熔斷）；驗收 state 一律讀在 close 之後。
+* 驗證入口：`examples/browser_scrape.py`（ok 需含 violations_new==0）＋
+  `tests/test_sidecar_browser.py` E1–E10（含 E9 收尾∕E10 evaluate 語意）。
+
 ### 13.1 結構∕身分
 
 * sidecar＝loopback HTTP(S) proxy（僅綁 `127.0.0.1`，隨機端口）＋瀏覽器層攔截 adapter。**不做 TLS 攔截**（Ed 紅線）。

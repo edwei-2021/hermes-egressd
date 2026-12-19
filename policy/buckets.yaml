@@ -4,6 +4,18 @@
 # 嚴禁密鑰∕個資：需要 token 的站只寫環境變數名稱，由抓取端自讀（SPEC §11）。
 # 比對語意（egressd_client.infer_bucket 實證）：精確主機 > `*.母域` 萬用字元，
 # 萬用字元取最長後綴；未在册主機 → 客戶端 fail-closed（no_bucket_map，不外出）。
+#
+# 瀏覽器出口紀律（12-20 補條，Ed 定案「補進 L0 政策」；契約正典 SPEC §13）：
+#   1. 受管理瀏覽器（egressd_sidecar.ManagedBrowser＋AuthenticatedProxy＋
+#      PairingLedger）是唯一的瀏覽器出口。高層程式（L4+）直接
+#      playwright.chromium.launch() 不上代理＝繞道，政策上禁止。
+#   2. 瀏覽器請求與 HTTP 出口走同一域名冊∕同一桶∕同一熔斷——
+#      渲染不豁免速率∕每日額度。
+#   3. 收尾紀律：程式結束前必經 ManagedBrowser.close() 就地結算在途請求
+#      （12-20 實測：favicon 未收尾 → lease 回收誤記 violations+2，污染
+#      熔斷輸入）。驗收 state 一律讀在 close 之後。
+#   4. 驗證入口：examples/browser_scrape.py（只打 127.0.0.1 fixture，
+#      ok 需含 violations==0）；CI browser job 跑 E1–E10。
 # ============================================================================
 version: 1
 lease_s: 120                     # 預設租約＝SPEC §5 正典（真瀏覽器含人工等待時用桶級 lease_s 覆寫）

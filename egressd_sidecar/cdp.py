@@ -223,8 +223,26 @@ class ManagedBrowser:
         return mb
 
     async def close(self):
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
         if self._expire_task:
             self._expire_task.cancel()
+        # §13 收尾紀律（12-20 實測修正）：程序結束前必須把仍握有許可證的
+        # 請求全部就地結算。放著不管＝daemon 只能等 lease 逾時回收，
+        # 把正常關閉記成 violations（實測：favicon 讓 violations+2，
+        # 誤傷熔斷∕保護決策的輸入）。單張結算失敗不阻擋關閉——
+        # daemon 的 lease 回收是最後一道，不是常規路徑。
+        ledger = getattr(self.gate, "ledger", None)
+        if ledger is not None:
+            try:
+                for key in await ledger.open_granted_keys():
+                    try:
+                        await ledger.settle(key, error="closed_before_completion")
+                    except Exception:               # noqa: BLE001 — 見上
+                        pass
+            except Exception:                       # noqa: BLE001
+                pass
         await self.conn.close()
         if self.proc.poll() is None:
             self.proc.terminate()
@@ -271,6 +289,24 @@ class ManagedBrowser:
             if res.get("errorText") is None:
                 res = dict(res, errorText="wait_timeout")
         return res
+
+    async def evaluate(self, target_id: str, expression: str, *,
+                       timeout: float = 20.0):
+        """在 page 執行 JS 並取回可序列化結果（供 adapter 抽取 DOM）。
+
+        Runtime.evaluate＋returnByValue：只回傳可 JSON 化的值；JS 拋錯＝
+        RuntimeError（呼叫端依源隔離處置，不得當空結果吞掉）。
+        """
+        sid = self._session_of_target(target_id)
+        r = await self.conn.send(
+            "Runtime.evaluate",
+            {"expression": expression, "returnByValue": True,
+             "awaitPromise": True},
+            session_id=sid, timeout=timeout)
+        if r.get("exceptionDetails"):
+            raise RuntimeError(
+                f"js_exception: {(r['exceptionDetails'].get('exception') or {}).get('description', 'unknown')!s:.200}")
+        return (r.get("result") or {}).get("value")
 
     def _pop_waiter(self, target_id, fut):
         ws = self._load_waiters.get(target_id, [])
