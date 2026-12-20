@@ -39,6 +39,14 @@ from .trace import TraceSink, redact_url
 import websockets
 
 
+# These CDP events are transient. The caller owns interpretation and storage.
+_DIAGNOSTIC_METHODS = (
+    "Runtime.exceptionThrown", "Runtime.consoleAPICalled", "Log.entryAdded",
+    "Page.frameNavigated", "Page.domContentEventFired", "Page.loadEventFired",
+)
+_MAX_DIAGNOSTIC_EVENT_BYTES = 8 * 1024
+
+
 class CDPError(RuntimeError):
     def __init__(self, code, message):
         super().__init__(f"{code}: {message}")
@@ -107,12 +115,24 @@ class CDPConnection:
                 if not fut.done():
                     fut.set_exception(ConnectionError("CDP 連線中斷"))
             self._pending.clear()
+        finally:
+            self.closed.set()
 
     async def close(self):
         with contextlib.suppress(Exception):
             await self._ws.close()
         if self._reader:
-            self._reader.cancel()
+            # A synchronous diagnostic handler must finish consuming the last
+            # received frame before the owner flushes its evidence file.
+            try:
+                await asyncio.wait_for(asyncio.shield(self._reader), 5)
+                return True
+            except (asyncio.TimeoutError, Exception):
+                self._reader.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await self._reader
+                return False
+        return True
 
 
 def _browser_ws_url(port: int) -> str:
@@ -142,13 +162,19 @@ class ManagedBrowser:
     """
 
     def __init__(self, conn: CDPConnection, browser_proc, gate, registry,
-                 *, log=None, acquire_timeout_s: float = 0.0):
+                 *, log=None, acquire_timeout_s: float = 0.0,
+                 on_event: Callable[[dict], None] | None = None):
         self.conn = conn
         self.proc = browser_proc
         self.gate = gate
         self.registry = registry
         self.log = log or (lambda ev, **f: None)
         self.acquire_timeout_s = acquire_timeout_s
+        self._on_event = on_event
+        self._diagnostic_counts = {"enable_failures": 0,
+                                   "callback_failures": 0,
+                                   "dispatch_dropped": 0}
+        self._diagnostic_incomplete = False
         self.contexts: dict[str, str] = {}          # context_id -> bctx id
         self.bctx_to_context: dict[str, str] = {}
         self.credentials: dict[str, object] = {}    # context_id -> ProxyCredential
@@ -171,7 +197,9 @@ class ManagedBrowser:
     async def launch(cls, gate, registry, proxy_port: int,
                      *, executable: str, headless: bool = True,
                      extra_args=(), log=None,
-                     acquire_timeout_s: float = 0.0) -> "ManagedBrowser":
+                     acquire_timeout_s: float = 0.0,
+                     on_event: Callable[[dict], None] | None = None
+                     ) -> "ManagedBrowser":
         udd = os.path.mkdtemp(prefix="managed_chrome_") \
             if hasattr(os, "mkdtemp") else _mkdtemp()
         args = [executable,
@@ -211,7 +239,7 @@ class ManagedBrowser:
                 raise RuntimeError("讀不到 DevToolsActivePort")
             conn = await CDPConnection.connect(_browser_ws_url(port))
             mb = cls(conn, proc, gate, registry, log=log,
-                     acquire_timeout_s=acquire_timeout_s)
+                     acquire_timeout_s=acquire_timeout_s, on_event=on_event)
             conn.on("Target.attachedToTarget", mb._on_attached)
             conn.on("Target.detachedFromTarget", mb._on_detached)
             conn.on("Page.loadEventFired", mb._on_load)
@@ -221,6 +249,11 @@ class ManagedBrowser:
             conn.on("Network.responseReceived", mb._on_response)
             conn.on("Network.loadingFinished", mb._on_finished)
             conn.on("Network.loadingFailed", mb._on_failed)
+            if on_event is not None:
+                # Register before auto-attach, including the first target.
+                for method in _DIAGNOSTIC_METHODS:
+                    conn.on(method, lambda params, sid, method=method:
+                            mb._on_diagnostic(method, params, sid))
             # Q1 有界診斷（專家覆核 12-20 可選擴充 #2；Ed 12-20 分層定案）：
             # env 存在才掛，且**只掛 Network 域**＝准入決定的本層親筆帳
             # （URL 去 query、狀態碼、攔截原因；無 body/headers/cookies）。
@@ -256,6 +289,9 @@ class ManagedBrowser:
     async def close(self):
         if getattr(self, "_closed", False):
             return
+        if self._on_event is not None and self.conn.closed.is_set():
+            # The reader stopped before the planned browser shutdown.
+            self._diagnostic_incomplete = True
         self._closed = True
         if self._expire_task:
             self._expire_task.cancel()
@@ -280,7 +316,9 @@ class ManagedBrowser:
                 except subprocess.TimeoutExpired:
                     self.proc.kill()
                     await asyncio.to_thread(self.proc.wait, timeout=8)
-            await self.conn.close()
+            drained = await self.conn.close()
+            if self._on_event is not None and not drained:
+                self._diagnostic_incomplete = True
             _tr = getattr(self, "_trace", None)
             if _tr is not None:                    # 診斷緩衝收尾落盤
                 _tr.flush()
@@ -390,6 +428,17 @@ class ManagedBrowser:
                 "patterns": [{"urlPattern": "*"}],
                 "handleAuthRequests": True}, session_id=sid)
             await self.conn.send("Network.enable", {}, session_id=sid)
+            if self._on_event is not None:
+                domains = ["Runtime.enable", "Log.enable"]
+                if self._targets[sid].target_type in {"page", "iframe"}:
+                    domains.append("Page.enable")
+                for domain in domains:
+                    try:
+                        await self.conn.send(domain, {}, session_id=sid)
+                    except Exception:
+                        # Diagnostics cannot change Fetch admission or resume.
+                        self._diagnostic_counts["enable_failures"] += 1
+                        self._diagnostic_incomplete = True
         finally:
             # 無論 enable 成敗都要 resume，否則 target 永遠卡在等 debugger；
             # 若 Fetch 啟用失敗，網路請求將因 407 無人應答而自然餓死（fail-closed）。
@@ -414,6 +463,36 @@ class ManagedBrowser:
         if t and t.browser_context_id in self.bctx_to_context:
             return self.bctx_to_context[t.browser_context_id]
         return "UNMANAGED"
+
+    def diagnostic_status(self) -> dict:
+        """Generic transport status; never contains page data or secrets."""
+        return {**self._diagnostic_counts,
+                "incomplete": self._diagnostic_incomplete}
+
+    def _on_diagnostic(self, method: str, params: dict, sid: str | None):
+        """Synchronous, bounded dispatch; the trusted sink must offer_nowait."""
+        target = self._targets.get(sid)
+        if target is None:
+            self._diagnostic_counts["dispatch_dropped"] += 1
+            self._diagnostic_incomplete = True
+            return
+        envelope = {"version": 1, "method": method,
+                    "session_id": sid, "target_id": target.target_id,
+                    "context_id": self.bctx_to_context.get(
+                        target.browser_context_id),
+                    "timestamp_s": time.time(), "params": params}
+        try:
+            # Drop the entire event, never deliver a misleading truncated dict.
+            size = len(json.dumps(envelope, ensure_ascii=False,
+                                  separators=(",", ":")).encode("utf-8"))
+            if size > _MAX_DIAGNOSTIC_EVENT_BYTES:
+                self._diagnostic_counts["dispatch_dropped"] += 1
+                self._diagnostic_incomplete = True
+                return
+            self._on_event(envelope)
+        except Exception:
+            self._diagnostic_counts["callback_failures"] += 1
+            self._diagnostic_incomplete = True
 
     async def _on_paused(self, params, sid):
         key = (sid, params["requestId"])

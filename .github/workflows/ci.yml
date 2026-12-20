@@ -54,6 +54,10 @@ jobs:
       - name: B5 auto-attach listener-order regression (browser extra only)
         # 同 B4 慣例：unit job 依 importorskip skip；真正執行閘在這裡。
         run: python -m pytest tests/test_autoattach_order_review.py -v
+      - name: B6 diagnostic event transit (real Chromium + controlled CDP)
+        run: |
+          python -m pytest tests/test_event_transit.py -v --junit-xml=event.xml
+          python tools/check_diagnostic_junit.py --junit event.xml --min-tests 5
       - name: Evidence gate (8 executed, zero skipped, zero failures)
         if: always()
         run: python tools/check_browser_evidence.py --junit browser.xml
