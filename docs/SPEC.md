@@ -65,7 +65,7 @@ L0 是全域**對外請求的速率治理層**（egress governor）。它只回�
 | I5 | 每個決定都留痕 | 每次 acquire/complete/熔斷/重載都寫一行 JSONL 稽核（§8） |
 | I6 | 崩潰也要收尾 | 領證後沒歸證 → lease 過期自動釋放槽位＋計 violations（§6.3） |
 
-**不在 L0 範圍**：HTTP client 重試策略、內容解析、任何域名以外的業務語意、TLS 攔截、代理串接。L0 是純 UDS RPC 服務，不是 proxy。
+**L0 元件邊界**：Governor 控制面是純 UDS RPC，既不代打 HTTP，也不處理回應內容；同 repo 的受管瀏覽器 sidecar 含經認證的 loopback proxy（§13）。HTTP client 的來源重試策略、頁面內容解析、來源業務語意與診斷證據的持久化歸上層實例。L0 可以在受管路徑中機械地暫時轉送通用 CDP 事件；這不賦予 L0 解析或保存特定應用資料的責任。L0 的 Network 稽核只記自身治理所需欄位，並非禁止上層在獨立實例保存必要的 body、origin headers 或 origin cookies。代理憑證與 Governor 密鑰仍只歸 L0。
 
 **威脅模型（L0-3，12-18 外部覆核定稿——誠實聲明保證範圍）**：本系統為**單機單使用者**。L0 保證的對象是「誠實客戶端的錯誤與投機取巧」——防忘領證、防繞速率、防未在册主機（§9 嚴格域閘）。對抗面**不是**同 uid 的本機惡意進程：這種進程本來就能直連任何外部站，也能繞過 `EgressClient` 直接對資料面 socket 自行領證——任何 daemon 端檢查都擋不住它，把「擋得住」寫進文件就是虛假保證。因此分層是：客戶端 `_gate` 為**主保證**（唯一准用管道，未在册零位元組不發）；daemon 域檢查是**自報式防衛縱深**（抓錯誤、不抓攻擊）；UDS 權限（資料面 0660／管理面 0600）防的是**其他使用者**的誤存取，不是同使用者。
 
@@ -545,6 +545,7 @@ permit 的請求一律**在目的站 I/O 之前失敗**。每張證**恰好結�
   在 `breaker.trip_count=2` 下兩次誤記即可誤熔斷）；驗收 state 一律讀在 close 之後。
 * 驗證入口：`examples/browser_scrape.py`（ok 需含 violations_new==0）＋
   `tests/test_sidecar_browser.py` E1–E10（含 E9 收尾∕E10 evaluate 語意）。
+* **診斷資料責任**：L0 稽核與 CDP trace 的落盤範圍僅限本層通用網路事件。上層可選擇訂閱受管瀏覽器的通用事件，於自身任務實例解讀及保存頁面層證據；L0 只負責短暫轉交，不持久化∕聚合應用內容。上層對 body、origin headers、origin cookies 的受限保存並未被 L0 trace 的欄位限制禁止；若需新增擷取能力，必須另訂經受管路徑的介面與測試。L0 代理憑證不得轉交。
 
 ### 13.1 結構∕身分
 

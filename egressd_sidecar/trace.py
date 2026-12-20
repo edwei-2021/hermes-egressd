@@ -4,11 +4,12 @@
 域**事件的元資料落盤，用於分辨「渲染 0 卡」的成因（政策擋掉必要請求 vs
 站側不餵資料 vs 端點失蹤）。
 
-分層定案（Ed 12-20）：底層只記本層（准入∕出口）的親筆帳＝Network 域。
-Runtime∕Log 屬上層資訊，本層一概不經手；上層個案需要時在自己的
-instance 掛 listener（hermes-realestate-core SPEC-REQ-upper-diagnostics）。
+分層定案（Ed 12-20）：本 L0 trace 只記本層（准入∕出口）的 Network 事實。
+本 trace 不訂閱或保存 Runtime∕Log；若有上層可選事件透傳，L0 只作通用
+記憶體傳遞，上層個案在自己的 instance 解讀∕持久化。
 
-紅線：不存 response body、headers、cookies、憑證；URL 一律去 query∕fragment；
+本 trace 不存 response body、headers、cookies、憑證；這是本層稽核的
+欄位規則，並非上層受限證據保存的全域禁令。URL 一律去 query∕fragment；
 訊息欄位截斷。純 stdlib，可離線單元測。
 """
 from __future__ import annotations

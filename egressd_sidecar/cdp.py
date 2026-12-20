@@ -212,9 +212,6 @@ class ManagedBrowser:
             conn = await CDPConnection.connect(_browser_ws_url(port))
             mb = cls(conn, proc, gate, registry, log=log,
                      acquire_timeout_s=acquire_timeout_s)
-            await conn.send("Target.setAutoAttach", {
-                "autoAttach": True, "waitForDebuggerOnStart": True,
-                "flatten": True})
             conn.on("Target.attachedToTarget", mb._on_attached)
             conn.on("Target.detachedFromTarget", mb._on_detached)
             conn.on("Page.loadEventFired", mb._on_load)
@@ -227,8 +224,8 @@ class ManagedBrowser:
             # Q1 有界診斷（專家覆核 12-20 可選擴充 #2；Ed 12-20 分層定案）：
             # env 存在才掛，且**只掛 Network 域**＝准入決定的本層親筆帳
             # （URL 去 query、狀態碼、攔截原因；無 body/headers/cookies）。
-            # Runtime／Log 屬上層資訊——底層不存上層，需要者（L4）在
-            # 自己的 instance 掛自己的 listener（SPEC-REQ-upper-diagnostics）。
+            # Runtime／Log 不是本 trace 的落盤資料；上層若要接收頁面事件，
+            # 需另由通用可選鉤子暫時轉送並在自己的 instance 解讀∕保存。
             trace_path = os.environ.get("EGRESSD_CDP_TRACE")
             if trace_path:
                 mb._trace = TraceSink(trace_path)
@@ -236,6 +233,12 @@ class ManagedBrowser:
                 conn.on("Network.requestWillBeSent", mb._on_trace_request)
                 conn.on("Network.responseReceived", mb._on_trace_response)
                 conn.on("Network.loadingFailed", mb._on_trace_failed)
+            # Auto-attach may emit Target.attachedToTarget before the command
+            # reply arrives. Register every listener first, or the first
+            # target can be missed (including its first-script diagnostics).
+            await conn.send("Target.setAutoAttach", {
+                "autoAttach": True, "waitForDebuggerOnStart": True,
+                "flatten": True})
             mb._expire_task = asyncio.create_task(mb._expire_loop())
             return mb
         except BaseException:
