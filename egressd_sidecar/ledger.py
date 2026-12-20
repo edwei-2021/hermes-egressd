@@ -43,6 +43,8 @@ class PairingLedger:
         self.clock = clock
         self._entries: dict[Hashable, _Entry] = {}
         self._lock = asyncio.Lock()
+        self._closing = False
+        self._acquire_tasks: set[asyncio.Task] = set()
 
     async def acquire(self, key: Hashable, context: str, url: str,
                       op: str, *, timeout_s: float = 0.0) -> Grant:
@@ -56,6 +58,8 @@ class PairingLedger:
         if not context:
             raise PairingError("missing_context")
         async with self._lock:
+            if self._closing:
+                raise PairingError("pairing_closing")
             if key in self._entries:
                 raise PairingError("duplicate_request_key")
             if len(self._entries) >= self.global_cap or sum(
@@ -63,6 +67,10 @@ class PairingLedger:
             ) >= self.per_context:
                 raise PairingError("pairing_overflow")
             self._entries[key] = _Entry(context)
+            current = asyncio.current_task()
+            if current is not None:
+                self._acquire_tasks.add(current)
+                current.add_done_callback(self._acquire_tasks.discard)
 
         async def perform():
             bucket = await self.gov.bucket_for(url)
@@ -106,11 +114,30 @@ class PairingLedger:
                 raise asyncio.CancelledError
         return grant
 
+    async def quiesce(self, *, timeout_s: float = 75.0) -> None:
+        """Stop admission and await all claims, including their cancellation settlement.
+
+        The acquire RPC is shielded: canceling its task cannot prove no permit
+        was issued. Mark pending entries canceled and let them learn the RPC
+        result, then settle every grant before this method returns.
+        """
+        async with self._lock:
+            self._closing = True
+            for entry in self._entries.values():
+                if entry.state == "ACQUIRING":
+                    entry.canceled = True
+            pending = list(self._acquire_tasks)
+        if pending:
+            await asyncio.wait_for(
+                asyncio.gather(*pending, return_exceptions=True), timeout_s)
+
     async def continued(self, key: Hashable) -> None:
         async with self._lock:
             entry = self._entries.get(key)
             if entry is None or entry.state != "GRANTED":
                 raise PairingError("continue_without_grant")
+            if self._closing:
+                raise PairingError("pairing_closing")
             if entry.deadline is not None and self.clock() >= entry.deadline:
                 raise PairingError("lease_expired_before_continue")
             entry.state = "IN_FLIGHT"

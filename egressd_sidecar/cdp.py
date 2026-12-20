@@ -185,42 +185,55 @@ class ManagedBrowser:
         args.extend(extra_args)
         proc = subprocess.Popen(args, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL)
-        # port：輪詢 user-data-dir/DevToolsActivePort（第 1 行=port）
-        tap = os.path.join(udd, "DevToolsActivePort")
-        deadline = time.monotonic() + 30
-        port = None
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                raise RuntimeError(f"chromium 啟動即退出 rc={proc.returncode}")
-            if os.path.exists(tap):
+        conn = None
+        try:
+            # port：輪詢 user-data-dir/DevToolsActivePort（第 1 行=port）
+            tap = os.path.join(udd, "DevToolsActivePort")
+            deadline = time.monotonic() + 30
+            port = None
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise RuntimeError(f"chromium 啟動即退出 rc={proc.returncode}")
+                if os.path.exists(tap):
+                    try:
+                        with open(tap) as f:
+                            first = f.readline().strip()
+                        if first:
+                            port = int(first)
+                            break
+                    except (ValueError, OSError):
+                        pass
+                await asyncio.sleep(0.05)
+            if port is None:
+                raise RuntimeError("讀不到 DevToolsActivePort")
+            conn = await CDPConnection.connect(_browser_ws_url(port))
+            mb = cls(conn, proc, gate, registry, log=log,
+                     acquire_timeout_s=acquire_timeout_s)
+            await conn.send("Target.setAutoAttach", {
+                "autoAttach": True, "waitForDebuggerOnStart": True,
+                "flatten": True})
+            conn.on("Target.attachedToTarget", mb._on_attached)
+            conn.on("Target.detachedFromTarget", mb._on_detached)
+            conn.on("Page.loadEventFired", mb._on_load)
+            conn.on("Page.navigateFailed", mb._on_load)
+            conn.on("Fetch.requestPaused", mb._on_paused)
+            conn.on("Fetch.authRequired", mb._on_auth)
+            conn.on("Network.responseReceived", mb._on_response)
+            conn.on("Network.loadingFinished", mb._on_finished)
+            conn.on("Network.loadingFailed", mb._on_failed)
+            mb._expire_task = asyncio.create_task(mb._expire_loop())
+            return mb
+        except BaseException:
+            if conn is not None:
+                await conn.close()
+            if proc.poll() is None:
+                proc.terminate()
                 try:
-                    first = open(tap).readline().strip()
-                    if first:
-                        port = int(first)
-                        break
-                except (ValueError, OSError):
-                    pass
-            time.sleep(0.05)
-        if port is None:
-            proc.kill()
-            raise RuntimeError("讀不到 DevToolsActivePort")
-        conn = await CDPConnection.connect(_browser_ws_url(port))
-        mb = cls(conn, proc, gate, registry, log=log,
-                 acquire_timeout_s=acquire_timeout_s)
-        await conn.send("Target.setAutoAttach", {
-            "autoAttach": True, "waitForDebuggerOnStart": True,
-            "flatten": True})
-        conn.on("Target.attachedToTarget", mb._on_attached)
-        conn.on("Target.detachedFromTarget", mb._on_detached)
-        conn.on("Page.loadEventFired", mb._on_load)
-        conn.on("Page.navigateFailed", mb._on_load)
-        conn.on("Fetch.requestPaused", mb._on_paused)
-        conn.on("Fetch.authRequired", mb._on_auth)
-        conn.on("Network.responseReceived", mb._on_response)
-        conn.on("Network.loadingFinished", mb._on_finished)
-        conn.on("Network.loadingFailed", mb._on_failed)
-        mb._expire_task = asyncio.create_task(mb._expire_loop())
-        return mb
+                    await asyncio.to_thread(proc.wait, timeout=8)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    await asyncio.to_thread(proc.wait, timeout=8)
+            raise
 
     async def close(self):
         if getattr(self, "_closed", False):
@@ -234,22 +247,29 @@ class ManagedBrowser:
         # 誤傷熔斷∕保護決策的輸入）。單張結算失敗不阻擋關閉——
         # daemon 的 lease 回收是最後一道，不是常規路徑。
         ledger = getattr(self.gate, "ledger", None)
-        if ledger is not None:
-            try:
+        try:
+            if ledger is not None:
+                # No new grants after this boundary. Pending acquire RPCs may
+                # still succeed; quiesce waits for their canceled settlement.
+                await ledger.quiesce()
+        finally:
+            # Terminate origin I/O before settling in-flight permits. Keep the
+            # event loop live while waiting for the process to exit.
+            if self.proc.poll() is None:
+                self.proc.terminate()
+                try:
+                    await asyncio.to_thread(self.proc.wait, timeout=8)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    await asyncio.to_thread(self.proc.wait, timeout=8)
+            await self.conn.close()
+            if ledger is not None:
                 for key in await ledger.open_granted_keys():
                     try:
                         await ledger.settle(key, error="closed_before_completion")
-                    except Exception:               # noqa: BLE001 — 見上
-                        pass
-            except Exception:                       # noqa: BLE001
-                pass
-        await self.conn.close()
-        if self.proc.poll() is None:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
+                    except Exception as exc:       # keep unresolved ID visible
+                        self.log("ANOMALY", reason="close_settle",
+                                 key=str(key)[:80], err=str(exc)[:120])
 
     # ---- context∕page ------------------------------------------------------
 
