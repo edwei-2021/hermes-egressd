@@ -90,6 +90,10 @@ class Site(BaseHTTPRequestHandler):
             return self._send(200, b"slow done")
         if path == "/page":
             return self._send(200, b"<html><body>page</body></html>")
+        if path == "/diag":
+            return self._send(200, b'<html><body><div class="card"></div>'
+                              b'<script>console.error("fixture-secret");'
+                              b'throw new Error("fixture-secret")</script></body></html>')
         if path == "/hangpage":
             # E9：載入事件會等圖片 → navigate 逾時時圖片請求仍在途（in-flight）
             return self._send(
@@ -97,7 +101,7 @@ class Site(BaseHTTPRequestHandler):
         return self._send(200, b"ok")
 
 
-async def build_stack(tmp_path, *, policy=None, lease_s=None):
+async def build_stack(tmp_path, *, policy=None, lease_s=None, on_event=None):
     site = ThreadingHTTPServer(("127.0.0.1", 0), Site)
     threading.Thread(target=site.serve_forever, daemon=True).start()
     stack = {"site": site, "site_port": site.server_address[1]}
@@ -115,7 +119,8 @@ async def build_stack(tmp_path, *, policy=None, lease_s=None):
     sidelog: list[tuple] = []
     mb = await ManagedBrowser.launch(
         gate, registry, port, executable=chromium_exe(),
-        log=lambda ev, **f: sidelog.append((ev, f)))
+        log=lambda ev, **f: sidelog.append((ev, f)),
+        **({"on_event": on_event} if on_event is not None else {}))
     stack.update(gov=gov, registry=registry, proxy=proxy, pxlog=pxlog,
                  ledger=ledger, gate=gate, mb=mb, sidelog=sidelog)
 
