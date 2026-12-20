@@ -34,6 +34,7 @@ from typing import Awaitable, Callable
 
 from .ledger import PairingError
 from .proxy import ProxyCredential, SessionRegistry
+from .trace import TraceSink, redact_url
 
 import websockets
 
@@ -152,6 +153,8 @@ class ManagedBrowser:
         self.bctx_to_context: dict[str, str] = {}
         self.credentials: dict[str, object] = {}    # context_id -> ProxyCredential
         self._targets: dict[str, _Target] = {}      # session_id -> _Target
+        self._trace = None                          # Q1 診斷 TraceSink（env 開）
+        self._trace_req: dict = {}                  # (sid, requestId) -> redacted url
         self._load_waiters: dict[str, list] = {}
         # 同一邏輯請求跨 redirect 各跳共用 request id，故中間跳要在下一跳
         # paused 時結帳——PoC 12-17 實測：中間跳沒有自己的 loadingFinished。
@@ -221,6 +224,18 @@ class ManagedBrowser:
             conn.on("Network.responseReceived", mb._on_response)
             conn.on("Network.loadingFinished", mb._on_finished)
             conn.on("Network.loadingFailed", mb._on_failed)
+            # Q1 有界診斷（專家覆核 12-20 可選擴充 #2；Ed 12-20 分層定案）：
+            # env 存在才掛，且**只掛 Network 域**＝准入決定的本層親筆帳
+            # （URL 去 query、狀態碼、攔截原因；無 body/headers/cookies）。
+            # Runtime／Log 屬上層資訊——底層不存上層，需要者（L4）在
+            # 自己的 instance 掛自己的 listener（SPEC-REQ-upper-diagnostics）。
+            trace_path = os.environ.get("EGRESSD_CDP_TRACE")
+            if trace_path:
+                mb._trace = TraceSink(trace_path)
+                mb._trace_req = {}
+                conn.on("Network.requestWillBeSent", mb._on_trace_request)
+                conn.on("Network.responseReceived", mb._on_trace_response)
+                conn.on("Network.loadingFailed", mb._on_trace_failed)
             mb._expire_task = asyncio.create_task(mb._expire_loop())
             return mb
         except BaseException:
@@ -263,6 +278,9 @@ class ManagedBrowser:
                     self.proc.kill()
                     await asyncio.to_thread(self.proc.wait, timeout=8)
             await self.conn.close()
+            _tr = getattr(self, "_trace", None)
+            if _tr is not None:                    # 診斷緩衝收尾落盤
+                _tr.flush()
             if ledger is not None:
                 for key in await ledger.open_granted_keys():
                     try:
@@ -495,6 +513,40 @@ class ManagedBrowser:
             self.gate.on_failed(
                 key, params.get("errorText") or "network_failed"),
             key, "failed")
+
+    # ---- Q1 有界診斷 trace（僅 EGRESSD_CDP_TRACE 存在時掛） ----------------
+
+    async def _on_trace_request(self, params, sid):
+        tr = getattr(self, "_trace", None)
+        if tr is None:
+            return
+        rq = params.get("request", {})
+        url = redact_url(rq.get("url"))
+        self._trace_req[(sid, params.get("requestId"))] = url
+        tr.record({"ev": "req", "method": rq.get("method"), "url": url,
+                   "type": params.get("type"),
+                   "loader": params.get("loaderId"), "target": sid})
+
+    async def _on_trace_response(self, params, sid):
+        tr = getattr(self, "_trace", None)
+        if tr is None:
+            return
+        info = params.get("response", {})
+        tr.record({"ev": "resp", "status": info.get("status"),
+                   "type": params.get("type"),
+                   "mimeType": info.get("mimeType"),
+                   "url": redact_url(info.get("url"))})
+
+    async def _on_trace_failed(self, params, sid):
+        tr = getattr(self, "_trace", None)
+        if tr is None:
+            return
+        url = self._trace_req.pop((sid, params.get("requestId")), None)
+        tr.record({"ev": "fail", "url": url,
+                   "error": params.get("errorText"),
+                   "blocked": params.get("blockedReason"),
+                   "canceled": bool(params.get("canceled")),
+                   "type": params.get("type")})
 
     # ---- lease 逾期 ∕ 中止 --------------------------------------------------
 
