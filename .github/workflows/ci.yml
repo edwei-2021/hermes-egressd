@@ -47,6 +47,10 @@ jobs:
           python tools/check_browser_evidence.py --collect collect.txt
       - name: E1–E10 acceptance (real Chromium, all traffic on 127.0.0.1)
         run: python -m pytest tests/test_sidecar_browser.py -v --junit-xml=browser.xml
+      - name: B4 close-race regression (needs browser extra for websockets)
+        # 本檔 import cdp 需 websockets——unit job 依慣例 skip；真正執行閘在這裡。
+        # 不寫進 browser.xml，避免干擾 E1–E10 證據斷言。
+        run: python -m pytest tests/test_close_race.py -v
       - name: Evidence gate (8 executed, zero skipped, zero failures)
         if: always()
         run: python tools/check_browser_evidence.py --junit browser.xml

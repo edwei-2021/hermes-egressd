@@ -7,7 +7,13 @@ violation even though no request reached the origin.
 """
 import asyncio
 
-from egressd_sidecar.cdp import ManagedBrowser
+import pytest
+
+# cdp.py 需要 websockets——repo 慣例：sidecar 系依賴屬 browser extra，
+# 缺件自動 skip（見 pyproject marker 說明）；CI browser job 必跑本檔。
+pytest.importorskip("websockets", reason="browser extra not installed")
+
+from egressd_sidecar.cdp import ManagedBrowser  # noqa: E402
 from egressd_sidecar.governor import Grant
 from egressd_sidecar.ledger import PairingError, PairingLedger
 
