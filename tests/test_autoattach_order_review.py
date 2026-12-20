@@ -7,7 +7,13 @@ event ordering. The frozen implementation registers its handler too late.
 import asyncio
 from pathlib import Path
 
-from egressd_sidecar import cdp
+import pytest
+
+# cdp.py 需要 websockets——repo 慣例：缺件自動 skip（unit job）；
+# 真正執行閘在 CI browser job 的 B5 步驟（同 test_close_race 模式）。
+pytest.importorskip("websockets", reason="browser extra not installed")
+
+from egressd_sidecar import cdp  # noqa: E402
 
 
 class FakeConnection:

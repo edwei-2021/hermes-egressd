@@ -51,6 +51,9 @@ jobs:
         # 本檔 import cdp 需 websockets——unit job 依慣例 skip；真正執行閘在這裡。
         # 不寫進 browser.xml，避免干擾 E1–E10 證據斷言。
         run: python -m pytest tests/test_close_race.py -v
+      - name: B5 auto-attach listener-order regression (browser extra only)
+        # 同 B4 慣例：unit job 依 importorskip skip；真正執行閘在這裡。
+        run: python -m pytest tests/test_autoattach_order_review.py -v
       - name: Evidence gate (8 executed, zero skipped, zero failures)
         if: always()
         run: python tools/check_browser_evidence.py --junit browser.xml
