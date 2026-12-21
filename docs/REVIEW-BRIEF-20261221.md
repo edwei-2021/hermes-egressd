@@ -40,18 +40,18 @@ The classifier only emits the semantic flag; cap values stay entirely in L0. (La
 ## 4. Usage interface (what your tests should drive)
 
 ### 4.1 Wire: UDS, one JSON line per RPC, one connection per call
-Client: `egressd/governor.py::UnixGovernor(socket_path, rpc_timeout_s=15)`.
+Client: `egressd_sidecar/governor.py::UnixGovernor(socket_path, rpc_timeout_s=15)`; async wrapper `acquire(bucket, op, trace_id, timeout_s=0.0, host=None, *, phase="per_request", page_id, context_id, top_target_id, page_capability) -> Grant`. (Corrected 2026-12-21 after external review — earlier revision of this brief listed wrong parameter names.)
 Request: `{"id":1,"method":M,"params":{...}}\n`, ≤ 64 KiB.
 Reply: single JSON line ≤ 1 MiB; `{"id":1,"result":R}` or `{"id":1,"error":{"code":C,"retry_after_s":T}}`.
 `GovernorDenied(code)` / `GovernorProtocolError` / `RpcError(code)` on the client.
 
 ### 4.2 Methods and phases (`method:"acquire"`)
-Common params: `bucket`, `url`, `mode`, `timeout`, `page_mode`. Page fields: `page_id`, `context_id`, `top_target_id`, `page_capability`.
+RPC params (validated at `core.py`): `bucket`, `op`, `trace_id`, `timeout_s` (0–3600; the async client adds its own RPC ceiling), optional `host` (domain-registry defense — if present it must map to the requested bucket). Page fields `page_id`, `context_id`, `top_target_id`, `page_capability`: **`per_request` must carry none**; **`page_open` requires the triple and must omit capability**; `page_subresource` / `page_reload` require all four.
 
 | phase | meaning | requires | returns / effects |
 |---|---|---|---|
 | `per_request` | legacy unit:request mode | — | one unit billed |
-| `page_open` | new page ownership | none of the page fields must be set | permit + `page_capability` (bearer); page-unit token charged; `pages_open` +1 |
+| `page_open` | new page ownership | triple required; `page_capability` must be omitted | permit + `page_capability` (bearer); page-unit token charged; `pages_open` +1 |
 | `page_subresource` | subresource or child frame request under an open page | full triple + capability | daily +1; `page_hard_cap` / `child_inflight_cap` enforced; page lease touched |
 | `page_reload` | same-URL top-document reload | full triple + capability | hard-cap counter re-arms; daily +1; audit `page_document_reload` |
 Missing/extra page fields → `RpcError("invalid page fields")` before any ledger touch.
@@ -82,7 +82,7 @@ Second gate: sidecar `ManagedBrowser.launch(..., page_unit=True)` (F1 fixed the 
 While page sessions are active, policy reload that changes page semantics is rejected (`page_sessions_active`) — drain pages first (HANDOFF rule).
 
 ### 4.4 Sidecar API (`egressd_sidecar/`)
-- `Classifier`: `attach(ctx, target, type, url)`, `main_frame(frame_id, url)`, `classify(event, *, bucket, page_enabled)` → `Decision(phase, page_id, context_id, top_target_id, frame_id, request_id)`; `commit_open(conn_id, cap)` returns True/False — False means the L4 fallback flips the browser to `page_degraded` (per_request path), surfaced via `ManagedBrowser.diagnostic_status()["page_degraded"]`.
+- `Classifier`: `attach(session_id, target_id, kind, context_id, *, parent_id=None, main_frame_id=None)` (call after `Page.getFrameTree`), `main_frame(session_id, frame_id)`, `classify(session_id, event, *, bucket, page_enabled)` → `Decision(phase, page_id, context_id, top_target_id, frame_id, request_id)`; `commit_open(top_target_id, page_id, ...)` returns True/False — False means the L4 fallback flips the browser to `page_degraded` (per_request path), surfaced via `ManagedBrowser.diagnostic_status()["page_degraded"]`.
 - `ManagedBrowser.launch(..., page_unit=False)`; `page_close(ctx_id, target_id)`; `diagnostic_status()` (failures must be counted, never raised).
 - Classifier crash → `page_degraded: True` + per_request fallback. Never allow an unattributed acquire to escape the sidecar.
 
