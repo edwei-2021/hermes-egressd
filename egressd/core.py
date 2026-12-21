@@ -535,7 +535,8 @@ class Governor:
         if trace_id is not None and not isinstance(trace_id, str):
             raise RpcError("DENY_POLICY", "bad_params", "trace_id 需為字串或 None")
         phase = phase or "per_request"
-        if phase not in ("per_request", "page_open", "page_subresource"):
+        if phase not in ("per_request", "page_open", "page_subresource",
+                         "page_reload"):
             raise RpcError("DENY_POLICY", "bad_params", "invalid phase")
         if phase == "per_request" and any(x is not None for x in
                 (page_id, context_id, top_target_id, page_capability)):
@@ -543,7 +544,7 @@ class Governor:
         if phase != "per_request" and (not isinstance(page_id, str)
                 or not isinstance(context_id, str)
                 or not isinstance(top_target_id, str)
-                or (phase == "page_subresource"
+                or (phase in ("page_subresource", "page_reload")
                     and not isinstance(page_capability, str))
                 or (phase == "page_open" and page_capability is not None)):
             raise RpcError("DENY_POLICY", "bad_params", "invalid page fields")
@@ -1087,6 +1088,17 @@ class Governor:
         now = self._now()
         half_open_probe = (b.open_until is not None and now >= b.open_until
                            and not b.cfg["protected"] and not b.give_up)
+        if phase == "page_reload":
+            # (b) 語意（Ed 12-21）：同址重載續用同頁，hard cap 重設計數。
+            # 主文件請求隨後以 page_subresource 結帳——permit 打child 標、
+            # daily 照計、桶代幣不扣（頁已在首次 page_open 扣過）。
+            try:
+                b.page_book.reload_document(page_key, page_capability)
+            except PageUnitError as exc:
+                return {"wait": (exc.code, 0.0)}
+            self.audit.emit("page_document_reload", bucket=b.name,
+                            page_id=page_key.page_id)
+            phase = "page_subresource"
         if phase == "page_subresource":
             try:
                 b.page_book.precheck_child(page_key, uuid.uuid4().hex,
