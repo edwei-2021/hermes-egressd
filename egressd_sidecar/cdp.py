@@ -37,7 +37,10 @@ from .pageunit_classifier import Classifier
 from .proxy import ProxyCredential, SessionRegistry
 from .trace import TraceSink, redact_url
 
-import websockets
+try:  # CI 分層依賴界：L0 unit job 不裝 browser extra；只有真連 CDP 才需要
+    import websockets
+except ModuleNotFoundError:  # pragma: no cover
+    websockets = None
 
 
 # These CDP events are transient. The caller owns interpretation and storage.
@@ -67,6 +70,9 @@ class CDPConnection:
 
     @classmethod
     async def connect(cls, url: str) -> "CDPConnection":
+        if websockets is None:  # browser extra 未裝（L0 unit 環境）
+            raise CDPError("websockets_missing",
+                           "install browser extra to connect CDP")
         ws = await websockets.connect(url, max_size=32 * 1024 * 1024,
                                       ping_interval=None,
                                       open_timeout=15,
@@ -110,7 +116,7 @@ class CDPConnection:
                         r = h(msg.get("params", {}), msg.get("sessionId"))
                         if asyncio.iscoroutine(r):
                             asyncio.ensure_future(r)
-        except (websockets.ConnectionClosed, Exception):
+        except Exception:  # 含 websockets.ConnectionClosed（原 tuple 本就含 Exception）
             self.closed.set()
             for fut in self._pending.values():
                 if not fut.done():
