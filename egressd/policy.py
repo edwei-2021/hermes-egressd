@@ -7,6 +7,42 @@ from __future__ import annotations
 
 import hashlib
 
+import encodings.idna as _idna
+
+
+def host_to_ascii(host: str) -> str | None:
+    """主機名正規化（SPEC §5，Ed 12-21 裁定：中文域名要能入冊）。
+
+    lower∕去尾點∕去空白，逐標籤 IDNA ToASCII 成 ACE（punycode）。回 None＝
+    無法正規化（空標籤、無效∕非正典 xn-- 標籤、nameprep 拒絕的字元），
+    呼叫端據此 fail-closed。**單一來源**：政策登記端與比對端共用本函數，
+    演算法不可能漂移；受管瀏覽器（Chromium 上線前已轉 punycode）送來的
+    ASCII 主機經本函數為恒等（僅 lower），既有冊逐字不受影響。
+    """
+    h = host.strip().rstrip(".").lower()
+    if not h:
+        return None
+    out = []
+    for lab in h.split("."):
+        if not lab:
+            return None                          # 空標籤（a..tw）
+        if lab.startswith("xn--"):
+            # ToASCII 不驗既有 ACE 前綴：自己 round-trip 驗證（解不出∕
+            # 非正典編碼∕空 suffix 皆拒絕），擋下永不會命中的無效鍵。
+            try:
+                back = lab[4:].encode("ascii").decode("punycode")
+                if not back or back.encode("punycode").decode("ascii") != lab[4:]:
+                    return None
+            except UnicodeError:
+                return None
+            out.append(lab)
+            continue
+        try:
+            out.append(_idna.ToASCII(lab).decode("ascii").lower())
+        except UnicodeError:
+            return None
+    return ".".join(out)
+
 DEFAULT_BREAKER = {
     "window_s": 60.0,     # 觀測窗：窗內 throttle(429) 次數達 trip_count 即熔斷
     "trip_count": 2,
@@ -188,11 +224,25 @@ def validate(policy: dict) -> dict:
     domains = policy.get("domains", {})
     if not isinstance(domains, dict):
         raise PolicyError("domains 需為映射")
+    norm: dict = {}
     for pattern, bkt in domains.items():
         if not isinstance(pattern, str):
             raise PolicyError(f"domains: 域名鍵需為字串，得到 {pattern!r}")
         if bkt not in buckets:
             raise PolicyError(f"domains.{pattern}: 指向未宣告的桶 {bkt!r}")
+        # 入冊正規化（Ed 12-21 裁定：中文域名要能入冊）：鍵一律以
+        # host_to_ascii 正規化成 ACE 後入冊；正規化後碰撞＝PolicyError
+        # （同域雙形登記是靜默遮蔽的來源，fail-closed）。
+        wildcard = pattern.startswith("*.")
+        ascii_key = host_to_ascii(pattern[2:] if wildcard else pattern)
+        if ascii_key is None:
+            raise PolicyError(f"domains: 域名鍵無法正規化為 ACE：{pattern!r}")
+        key = f"*.{ascii_key}" if wildcard else ascii_key
+        if key in norm:
+            raise PolicyError(f"domains.{pattern}: 正規化後與既有登記重複"
+                              f"（{key!r}）")
+        norm[key] = bkt
+    policy["domains"] = norm
     # l0.2：全域閘＋服務面容量（啟用與否都要驗 server 表）
     gate_enabled = _validate_gate(policy.get("egress_gate"))
     gate_total = (policy["egress_gate"].get("max_waiters_total",
