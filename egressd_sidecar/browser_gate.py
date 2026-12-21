@@ -36,9 +36,15 @@ class BrowserGate:
         settle. The adapter must close its context if abort_request fails.
         """
         try:
+            phase = getattr(request, "phase", "per_request")
+            page_fields = ({"phase": phase,
+                            "page_id": getattr(request, "page_id"),
+                            "top_target_id": getattr(request, "top_target_id"),
+                            "page_capability": getattr(request, "page_capability", None)}
+                           if phase != "per_request" else {})
             await self.ledger.acquire(request.key, request.context_id,
                                       request.url, request.method.lower(),
-                                      timeout_s=timeout_s)
+                                      timeout_s=timeout_s, **page_fields)
         except (GovernorDenied, AcquireUncertain, PairingError):
             await request.abort_request()
             return False

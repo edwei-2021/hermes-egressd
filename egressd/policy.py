@@ -18,7 +18,9 @@ DEFAULT_BREAKER = {
 TOP_KEYS = {"version", "lease_s", "breaker", "buckets", "domains",
             "egress_gate", "server"}
 BUCKET_KEYS = {"rate_per_min", "burst", "concurrency", "daily",
-               "protected", "lease_s", "breaker", "gate_weight"}
+               "protected", "lease_s", "breaker", "gate_weight",
+               "unit", "page_hard_cap", "child_inflight_cap", "page_lease_s",
+               "max_page_waiters"}
 BREAKER_KEYS = {"window_s", "trip_count", "base_s", "max_s", "jitter"}
 # l0.2（H1-05）：全域閘與服務面容量（正典：SPEC §6.7.2／提案 §2）
 GATE_KEYS = {"rate_per_min", "burst", "max_waiters_total",
@@ -154,6 +156,21 @@ def validate(policy: dict) -> dict:
         if "concurrency" in b: _num(b["concurrency"], 1, 100000, f"{where}.concurrency", integer=True)
         if "gate_weight" in b:
             _int_strict(b["gate_weight"], 1, 100, f"{where}.gate_weight")
+        if b.get("unit", "request") not in ("request", "page"):
+            raise PolicyError(f"{where}.unit: request or page required")
+        if b.get("unit") == "page":
+            for key, lo, hi in (("page_hard_cap", 1, 100000),
+                                ("child_inflight_cap", 1, 1024),
+                                ("max_page_waiters", 1, 256)):
+                if key not in b:
+                    raise PolicyError(f"{where}.{key}: required in page mode")
+                _int_strict(b[key], lo, hi, f"{where}.{key}")
+            if "page_lease_s" not in b:
+                raise PolicyError(f"{where}.page_lease_s: required in page mode")
+            _num(b["page_lease_s"], 5, 86400, f"{where}.page_lease_s")
+        elif any(k in b for k in ("page_hard_cap", "child_inflight_cap",
+                                   "max_page_waiters", "page_lease_s")):
+            raise PolicyError(f"{where}: page limits require unit: page")
         if b.get("daily") is not None:      # 省略或 null＝不限（SPEC §5）
             _num(b["daily"], 1, 1e10, f"{where}.daily", integer=True)
         if "protected" in b and not isinstance(b["protected"], bool):
@@ -225,6 +242,7 @@ def load(path: str) -> tuple[dict, str]:
         b.setdefault("burst", 1)
         b.setdefault("concurrency", 1)
         b.setdefault("protected", False)
+        b.setdefault("unit", "request")
         b.setdefault("gate_weight", 1)
         b["rate_per_min"] = float(b["rate_per_min"])
         bb = dict(g)

@@ -33,10 +33,14 @@ from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
 from .ledger import PairingError
+from .pageunit_classifier import Classifier
 from .proxy import ProxyCredential, SessionRegistry
 from .trace import TraceSink, redact_url
 
-import websockets
+try:  # CI 分層依賴界：L0 unit job 不裝 browser extra；只有真連 CDP 才需要
+    import websockets
+except ModuleNotFoundError:  # pragma: no cover
+    websockets = None
 
 
 # These CDP events are transient. The caller owns interpretation and storage.
@@ -66,6 +70,9 @@ class CDPConnection:
 
     @classmethod
     async def connect(cls, url: str) -> "CDPConnection":
+        if websockets is None:  # browser extra 未裝（L0 unit 環境）
+            raise CDPError("websockets_missing",
+                           "install browser extra to connect CDP")
         ws = await websockets.connect(url, max_size=32 * 1024 * 1024,
                                       ping_interval=None,
                                       open_timeout=15,
@@ -109,7 +116,7 @@ class CDPConnection:
                         r = h(msg.get("params", {}), msg.get("sessionId"))
                         if asyncio.iscoroutine(r):
                             asyncio.ensure_future(r)
-        except (websockets.ConnectionClosed, Exception):
+        except Exception:  # 含 websockets.ConnectionClosed（原 tuple 本就含 Exception）
             self.closed.set()
             for fut in self._pending.values():
                 if not fut.done():
@@ -163,7 +170,12 @@ class ManagedBrowser:
 
     def __init__(self, conn: CDPConnection, browser_proc, gate, registry,
                  *, log=None, acquire_timeout_s: float = 0.0,
-                 on_event: Callable[[dict], None] | None = None):
+                 on_event: Callable[[dict], None] | None = None,
+                 page_unit: bool = False):
+        # page_unit：只有上層明確要頁次制時才掛 Page.enable＋getFrameTree。
+        # 預設 False ＝ attach 流量與 baseline 逐呼叫相同（B6 邊界政策守則：
+        # 無必要不對真站加 CDP 呼叫）。
+        self.page_unit = page_unit
         self.conn = conn
         self.proc = browser_proc
         self.gate = gate
@@ -189,6 +201,13 @@ class ManagedBrowser:
         self._by_request: dict[tuple, tuple] = {}
         self._by_network: dict[tuple, tuple] = {}
         self._status: dict[tuple, int] = {}         # key -> 真實 HTTP 狀態
+        self._pages = Classifier()
+        self._page_open_events: dict[str, asyncio.Event] = {}
+        self._page_meta: dict[str, tuple[str, str, str, str]] = {}
+        self._pending_closes: set[str] = set()
+        self._page_degraded = False
+        self._heartbeat_tick = 0
+        self._page_locks: dict[str, asyncio.Lock] = {}
         self._expire_task: asyncio.Task | None = None
 
     # ---- 生命週期 ----------------------------------------------------------
@@ -245,6 +264,8 @@ class ManagedBrowser:
             conn.on("Page.loadEventFired", mb._on_load)
             conn.on("Page.navigateFailed", mb._on_load)
             conn.on("Fetch.requestPaused", mb._on_paused)
+            conn.on("Page.navigatedWithinDocument", mb._on_within_document)
+            conn.on("Page.frameNavigated", mb._on_frame_navigated)
             conn.on("Fetch.authRequired", mb._on_auth)
             conn.on("Network.responseReceived", mb._on_response)
             conn.on("Network.loadingFinished", mb._on_finished)
@@ -329,6 +350,8 @@ class ManagedBrowser:
                     except Exception as exc:       # keep unresolved ID visible
                         self.log("ANOMALY", reason="close_settle",
                                  key=str(key)[:80], err=str(exc)[:120])
+            for page_id in list(self._page_meta):
+                await self._close_page(page_id)
 
     # ---- context∕page ------------------------------------------------------
 
@@ -428,9 +451,25 @@ class ManagedBrowser:
                 "patterns": [{"urlPattern": "*"}],
                 "handleAuthRequests": True}, session_id=sid)
             await self.conn.send("Network.enable", {}, session_id=sid)
+            frame_id = None
+            if self.page_unit and self._targets[sid].target_type == "page":
+                try:
+                    await self.conn.send("Page.enable", {}, session_id=sid)
+                    tree = await self.conn.send("Page.getFrameTree", {},
+                                                session_id=sid)
+                    frame_id = ((tree.get("frameTree") or {}).get("frame") or {}).get("id")
+                except Exception:
+                    self.log("ANOMALY", reason="main_frame_unknown", session=sid)
+            self._pages.attach(sid, ti["targetId"], ti.get("type", "other"),
+                               self._context_of_session(sid),
+                               parent_id=ti.get("parentId"),
+                               main_frame_id=frame_id)
             if self._on_event is not None:
                 domains = ["Runtime.enable", "Log.enable"]
                 if self._targets[sid].target_type in {"page", "iframe"}:
+                    # baseline（v0.4.2 U1）：page 也要 Page.enable 才有
+                    # console 事件的 frameId。page_unit 下重複 enable 為
+                    # CDP 冪等操作，不得在此縮窄。
                     domains.append("Page.enable")
                 for domain in domains:
                     try:
@@ -449,6 +488,9 @@ class ManagedBrowser:
     async def _on_detached(self, params, _sid):
         sid = params.get("sessionId")
         t = self._targets.pop(sid, None)
+        closing = self._pages.detach(sid) if sid else None
+        if closing:
+            await self._close_page(closing[0])
         if t is not None:
             for k in [k for k, v in self._by_request.items() if v[0] == sid]:
                 key = self._by_request.pop(k)
@@ -467,7 +509,123 @@ class ManagedBrowser:
     def diagnostic_status(self) -> dict:
         """Generic transport status; never contains page data or secrets."""
         return {**self._diagnostic_counts,
-                "incomplete": self._diagnostic_incomplete}
+                "incomplete": self._diagnostic_incomplete,
+                "page_degraded": self._page_degraded}
+
+    async def _close_page(self, page_id: str):
+        meta = self._page_meta.get(page_id)
+        if meta is None:
+            return
+        bucket, context_id, top_id, capability = meta
+        try:
+            await self.gate.ledger.gov.page_control(
+                "close", bucket=bucket, page_id=page_id,
+                context_id=context_id, top_target_id=top_id,
+                page_capability=capability)
+            self._page_meta.pop(page_id, None)
+            self._pending_closes.discard(page_id)
+        except Exception as exc:
+            self._pending_closes.add(page_id)
+            self._page_degraded = True
+            self.log("ANOMALY", reason="page_close_failed", err=str(exc)[:120])
+
+    async def _classify_paused(self, req, params, sid):
+        """Resolve the policy bucket before assigning a browser page epoch.
+
+        A child arriving while the main document waits for a permit remains
+        paused at Fetch. It must never be released without the open capability.
+        """
+        bucket = await self.gate.ledger.gov.bucket_for(req.url)
+        page_enabled = await self.gate.ledger.gov.page_enabled(bucket)
+        if not page_enabled:
+            return
+        if self._page_degraded:
+            raise RuntimeError("page_control_unresolved")
+        target = self._targets.get(sid)
+        if target is None:
+            raise RuntimeError("target_detached")
+        registered = self._pages.targets.get(sid)
+        if registered is None or registered.context_id != req.context_id:
+            raise RuntimeError("page_context_mismatch")
+        lock = self._page_locks.setdefault(target.target_id, asyncio.Lock())
+        async with lock:
+            decision = self._pages.classify(sid, params, bucket=bucket,
+                                            page_enabled=True)
+            if decision.close_previous:
+                await self._close_page(decision.close_previous[0])
+                if self._page_degraded:
+                    raise RuntimeError("old_page_close_unresolved")
+            if decision.phase == "abort":
+                raise RuntimeError(decision.reason or "page_aborted")
+            if (decision.phase != "per_request"
+                    and req.context_id != decision.context_id):
+                raise RuntimeError("page_context_mismatch")
+            if decision.phase == "defer":
+                event = self._page_open_events.setdefault(
+                    decision.page_id, asyncio.Event())
+            else:
+                event = None
+                if decision.phase == "page_open":
+                    self._page_open_events[decision.page_id] = asyncio.Event()
+        if event is not None:
+            await asyncio.wait_for(event.wait(), timeout=15)
+            # The main request may have failed or a later navigation may have
+            # replaced this epoch. Reclassify under the same target lock.
+            async with lock:
+                decision = self._pages.classify(sid, params, bucket=bucket,
+                                                page_enabled=True)
+            if decision.phase == "defer":
+                raise RuntimeError("page_open_still_pending")
+            if decision.phase == "abort":
+                raise RuntimeError("page_open_failed")
+            if (decision.phase != "per_request"
+                    and req.context_id != decision.context_id):
+                raise RuntimeError("page_context_mismatch")
+        if decision.phase != "per_request":
+            req.phase = decision.phase
+            req.page_id = decision.page_id
+            req.top_target_id = decision.top_target_id
+            req.page_capability = decision.capability
+        return decision
+
+    async def _finalize_page_open(self, decision, req, accepted):
+        if decision is None or decision.phase != "page_open":
+            return
+        try:
+            grant = await self.gate.ledger.grant_for(req.key)
+            if accepted and grant and grant.page_capability:
+                if self._pages.commit_open(decision.top_target_id,
+                                           decision.page_id,
+                                           grant.page_capability):
+                    self._page_meta[decision.page_id] = (
+                        grant.bucket, decision.context_id,
+                        decision.top_target_id, grant.page_capability)
+                    return
+                # The target was detached or navigated while acquiring. Close
+                # the orphaned slot by its daemon-issued capability.
+                self._page_meta[decision.page_id] = (
+                    grant.bucket, decision.context_id,
+                    decision.top_target_id, grant.page_capability)
+                await self._close_page(decision.page_id)
+                self._page_degraded = True
+            self._pages.fail_open(decision.top_target_id, decision.page_id)
+        finally:
+            event = self._page_open_events.pop(decision.page_id, None)
+            if event is not None:
+                event.set()
+
+    async def _on_within_document(self, params, sid):
+        closed = self._pages.within_document(sid, params.get("frameId"),
+                                             params.get("url", ""))
+        if closed:
+            await self._close_page(closed[0])
+
+    async def _on_frame_navigated(self, params, sid):
+        frame = params.get("frame") or {}
+        if not frame.get("parentId") and frame.get("id"):
+            self._pages.main_frame(sid, frame["id"])
+            self._pages.committed_main_url(sid, frame["id"],
+                                            frame.get("url", ""))
 
     def _on_diagnostic(self, method: str, params: dict, sid: str | None):
         """Synchronous, bounded dispatch; the trusted sink must offer_nowait."""
@@ -515,9 +673,23 @@ class ManagedBrowser:
                 await self.gate.on_failed(prev, "redirected_no_status")
         self._hop_base[(sid, base)] = key
         req = _CdpPaused(self, sid, params)
+        decision = None
         try:
-            await self.gate.on_paused(req, timeout_s=self.acquire_timeout_s)
+            try:
+                decision = await self._classify_paused(req, params, sid)
+            except Exception as exc:
+                await req.abort_request()
+                self.log("ANOMALY", reason="page_classification_failed",
+                         key=str(key)[:80], err=str(exc)[:120])
+                self._hop_base.pop((sid, base), None)
+                return
+            accepted = await self.gate.on_paused(
+                req, timeout_s=(max(5.0, self.acquire_timeout_s)
+                                if getattr(req, "phase", "per_request") != "per_request"
+                                else self.acquire_timeout_s))
+            await self._finalize_page_open(decision, req, accepted)
         except Exception as exc:
+            await self._finalize_page_open(decision, req, False)
             # gate 已把帳收口（abort＋settle error）後再拋的 PairingError
             # （如 lease_expired_before_continue）不得讓事件任務裸掛。
             self.log("ANOMALY", reason="on_paused", key=str(key)[:80],
@@ -643,6 +815,23 @@ class ManagedBrowser:
                 self.log("ANOMALY", reason="expire_loop", err=str(exc)[:120])
 
     async def _expire_once(self):
+        for page_id in tuple(self._pending_closes):
+            await self._close_page(page_id)
+        self._heartbeat_tick += 1
+        if self._heartbeat_tick % 4 == 0:
+            for page_id, (bucket, context, top, capability) in list(
+                    self._page_meta.items()):
+                if page_id in self._pending_closes:
+                    continue
+                try:
+                    await self.gate.ledger.gov.page_control(
+                        "heartbeat", bucket=bucket, page_id=page_id,
+                        context_id=context, top_target_id=top,
+                        page_capability=capability)
+                except Exception as exc:
+                    self._page_degraded = True
+                    self.log("ANOMALY", reason="page_heartbeat_failed",
+                             err=str(exc)[:120])
         async def abort(key):
             sid = key[0]
             # 契約（ledger.expire docstring）：abort 只處理瀏覽器 I/O，
@@ -681,17 +870,20 @@ class ManagedBrowser:
         bctx = self.contexts.pop(context_id, None)
         if bctx is None:
             return
+        sids = {s for s, t in self._targets.items()
+                if t.browser_context_id == bctx}
+        for page_id, (_, owner, _, _) in list(self._page_meta.items()):
+            if owner == context_id:
+                await self._close_page(page_id)
         self.bctx_to_context.pop(bctx, None)
         cred = self.credentials.pop(context_id, None)
         if cred is not None:
             self.registry.revoke(cred)
         # 清掉該 context 所有 session 的追蹤表（ledger entry 留給
         # expire/事件路徑結帳，這裡不碰帳）。
-        sids = {s for s, t in self._targets.items()
-                if self.bctx_to_context.get(t.browser_context_id)
-                == context_id}
         for s in sids:
             self._targets.pop(s, None)
+            self._pages.detach(s)
         for table in (self._by_network, self._by_request, self._hop_base):
             for (s, rid) in [k for k in table if k[0] in sids]:
                 table.pop((s, rid), None)
@@ -710,6 +902,10 @@ class _CdpPaused:
         self.context_id = mb._context_of_session(sid)
         self.url = ev["request"]["url"]
         self.method = ev["request"]["method"]
+        self.phase = "per_request"
+        self.page_id = None
+        self.top_target_id = None
+        self.page_capability = None
         self._settled_pending = False
 
     async def continue_request(self):

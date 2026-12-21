@@ -34,6 +34,7 @@ class Grant:
     permit_id: str
     bucket: str
     lease_s: float
+    page_capability: str | None = None
 
 
 class UnixGovernor:
@@ -99,14 +100,25 @@ class UnixGovernor:
             return str(max(choices)[1])
         raise GovernorDenied("no_bucket_map")
 
+    async def page_enabled(self, bucket: str) -> bool:
+        state = await self._rpc("state", {"bucket": bucket}, self.rpc_timeout_s)
+        return (state.get("policy") or {}).get("unit") == "page"
+
     async def acquire(self, bucket: str, op: str, trace_id: str,
                       timeout_s: float = 0.0,
-                      host: str | None = None) -> Grant:
+                      host: str | None = None, *, phase="per_request",
+                      page_id=None, context_id=None, top_target_id=None,
+                      page_capability=None) -> Grant:
         timeout = max(self.rpc_timeout_s, timeout_s + 10)
         params = {"bucket": bucket, "op": op,
                   "trace_id": trace_id, "timeout_s": timeout_s}
         if host:
             params["host"] = host      # L0-1：daemon 第二道域閘（12-18）
+        if phase != "per_request":
+            params.update(phase=phase, page_id=page_id, context_id=context_id,
+                          top_target_id=top_target_id)
+            if page_capability is not None:
+                params["page_capability"] = page_capability
         try:
             result = await self._rpc("acquire", params, timeout)
             if "deny" in result:
@@ -119,12 +131,28 @@ class UnixGovernor:
                     isinstance(lease, bool) or not isinstance(lease, (int, float)) or
                     not math.isfinite(lease) or lease <= 0):
                 raise ValueError("invalid permit")
-            return Grant(pid, bkt, float(lease))
+            capability = permit.get("page_capability")
+            if phase == "page_open" and (not isinstance(capability, str)
+                                           or not capability):
+                raise ValueError("missing page capability")
+            return Grant(pid, bkt, float(lease), capability)
         except GovernorDenied:
             raise
         except (OSError, TimeoutError, GovernorProtocolError, ValueError,
                 KeyError, TypeError) as exc:
             raise AcquireUncertain("acquire_uncertain") from exc
+
+    async def page_control(self, action: str, *, bucket: str, page_id: str,
+                           context_id: str, top_target_id: str,
+                           page_capability: str) -> None:
+        if action not in ("close", "heartbeat"):
+            raise ValueError("invalid page action")
+        await self._rpc("page_" + action,
+                        {"bucket": bucket, "page_id": page_id,
+                         "context_id": context_id,
+                         "top_target_id": top_target_id,
+                         "page_capability": page_capability},
+                        self.rpc_timeout_s)
 
     async def complete(self, grant: Grant, *, status: int | None = None,
                        error: str | None = None) -> None:
