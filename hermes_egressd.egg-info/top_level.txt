@@ -1,3 +1,0 @@
-egressd
-egressd_client
-egressd_sidecar
