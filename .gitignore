@@ -21,3 +21,4 @@ conformance/rerun_stages.py
 # junit 本機產物不入庫
 *.xml
 .pytest_cache/
+*.egg-info/
