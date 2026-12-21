@@ -355,6 +355,9 @@ class Governor:
 
     def _closed_append(self, b: BucketState, rec: dict):
         """closed 進帳（附結案時刻、上限 CLOSED_CAP，擠出同步清索引）。"""
+        # R1（外部覆核 12-21）：page_capability 是 bearer 秘密，絕不入
+        # closed 帳∕快照檔。closed 唯一進帳點，在此統一剝除。
+        rec.pop("page_capability", None)
         rec.setdefault("closed_at", time.time())
         b.closed.appendleft(rec)
         while len(b.closed) > CLOSED_CAP:
@@ -812,10 +815,11 @@ class Governor:
         if w is None:
             q = self.wait_q.get(name)
             w = q[0] if q else None
-        if w is not None and w.phase == "page_subresource":
+        if w is not None and w.phase in ("page_subresource", "page_reload"):
             try:
                 b.page_book.precheck_child(w.page_key, "precheck",
-                                           w.page_capability)
+                                           w.page_capability,
+                                           enforce_hard_cap=(w.phase != "page_reload"))
             except PageUnitError as exc:
                 return exc.code, 0.05
             return None
@@ -845,10 +849,11 @@ class Governor:
         if w is None:
             q = self.wait_q.get(name)
             w = q[0] if q else None
-        if w is not None and w.phase == "page_subresource":
+        if w is not None and w.phase in ("page_subresource", "page_reload"):
             try:
                 b.page_book.precheck_child(w.page_key, "precheck",
-                                           w.page_capability)
+                                           w.page_capability,
+                                           enforce_hard_cap=(w.phase != "page_reload"))
                 return True
             except PageUnitError:
                 return False
@@ -925,10 +930,11 @@ class Governor:
                 continue
             self._rollover(b)
             hard = self._prechecks(b)
-            if hard is None and w.phase == "page_subresource":
+            if hard is None and w.phase in ("page_subresource", "page_reload"):
                 try:
                     b.page_book.precheck_child(w.page_key, "precheck",
-                                               w.page_capability)
+                                               w.page_capability,
+                                               enforce_hard_cap=(w.phase != "page_reload"))
                 except PageUnitError as exc:
                     if exc.code != "child_wait_for_slot":
                         hard = (exc.code, 0.0)
@@ -1088,21 +1094,23 @@ class Governor:
         now = self._now()
         half_open_probe = (b.open_until is not None and now >= b.open_until
                            and not b.cfg["protected"] and not b.give_up)
+        reload_pending = False
         if phase == "page_reload":
-            # (b) 語意（Ed 12-21）：同址重載續用同頁，hard cap 重設計數。
-            # 主文件請求隨後以 page_subresource 結帳——permit 打child 標、
-            # daily 照計、桶代幣不扣（頁已在首次 page_open 扣過）。
+            # (b) 語意（Ed 12-21）：同址重載續用同頁，hard cap 按一次文件
+            # 載入重設計數。R2（外部覆核 12-21）：check／commit 拆分——
+            # 先做無副作用擁有者校驗，重設與稽核延後到 child 槽∕全域閘
+            # 准入之後；被拒的重載不得解鎖 cap、稽核不得說謊。
             try:
-                b.page_book.reload_document(page_key, page_capability)
+                b.page_book.check_reload(page_key, page_capability)
             except PageUnitError as exc:
                 return {"wait": (exc.code, 0.0)}
-            self.audit.emit("page_document_reload", bucket=b.name,
-                            page_id=page_key.page_id)
+            reload_pending = True
             phase = "page_subresource"
         if phase == "page_subresource":
             try:
                 b.page_book.precheck_child(page_key, uuid.uuid4().hex,
-                                           page_capability)
+                                           page_capability,
+                                           enforce_hard_cap=not reload_pending)
             except PageUnitError as exc:
                 if exc.code == "child_wait_for_slot":
                     return {"wait": (exc.code, 0.05)}
@@ -1115,6 +1123,11 @@ class Governor:
             if self.gate.enabled and not self.gate.can_grant(now):
                 return {"wait": ("global_rate_exhausted",
                                  self.gate.seconds_to_next(now))}
+            if reload_pending:
+                # 准入的重載：同一把 governor 鎖內恰好重設一次，成功才稽核
+                b.page_book.commit_reload(page_key)
+                self.audit.emit("page_document_reload", bucket=b.name,
+                                page_id=page_key.page_id)
             if half_open_probe:
                 b.probe_outstanding = True
                 self.audit.emit("breaker_half_open", bucket=b.name)
