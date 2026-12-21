@@ -29,6 +29,7 @@ from .policy import (load as policy_load, PolicyError,
 from .gate import GateState, fx
 from .statestore import (NullStore, StateError, StateStore,          # noqa: F401 再匯出 StateError
                          EV_ACQ, EV_BRK, EV_CMP, EV_DEN, EV_LXP, EV_THR)
+from .pageunit import PageKey, PageUnitBook, PageUnitError
 
 
 def _match_domain(domains: dict, host: str) -> str | None:
@@ -71,6 +72,7 @@ class BucketState:
         # 同步清 permit 索引，maxlen 靜默擠出會洩漏索引）
         self.closed: deque = deque()
         self.active = 0                              # 佔用中的併發槽
+        self.page_book: PageUnitBook | None = None    # page slots live beyond request permits
         self.date = _today()
         self.daily_used = 0
         self.throttles: deque = deque()              # 最近 429 時刻（window 內計數）
@@ -120,10 +122,12 @@ class Waiter:
     （l0.1：到期以最後理由拒）；啟用閘一律 `wait_timeout`（SPEC §3 表）。
     """
     __slots__ = ("seq", "bucket", "op", "trace_id", "deadline", "arrived",
-                 "state", "result", "last_reason", "last_retry")
+                 "state", "result", "last_reason", "last_retry",
+                 "phase", "page_key", "page_capability")
 
     def __init__(self, seq, bucket, op, trace_id, deadline, arrived,
-                 last_reason=None, last_retry=None):
+                 last_reason=None, last_retry=None, phase="per_request",
+                 page_key=None, page_capability=None):
         self.seq = seq
         self.bucket = bucket
         self.op = op
@@ -134,6 +138,8 @@ class Waiter:
         self.result = None
         self.last_reason = last_reason
         self.last_retry = last_retry
+        self.phase, self.page_key = phase, page_key
+        self.page_capability = page_capability
 
 
 class Governor:
@@ -187,6 +193,9 @@ class Governor:
         # 與熱重載走同一把 RLock，啟動/運行兩階段鎖慣例一致。
         with self._lock:
             self.store.load(self)
+            for b in self.state.values():
+                if b.page_book is not None:
+                    b.page_book.generation = b.generation
         # R1（12-17 專家包）：啟動實際分配的有效 server 容量是不可變基準。
         # Daemon 只在構造時依 effective server 配置分配 selector/池/FD，
         # 重載無法長大資源；reload 候選的正規化 server 若與其不同
@@ -244,8 +253,43 @@ class Governor:
                 st.last_refill = self._now()   # 補水基準與治理器同鐘（l0.2）
                 self.state[name] = st
             else:
-                self.state[name].cfg = cfg
+                st = self.state[name]
+                if st.page_book is not None and any(
+                        st.cfg.get(k) != cfg.get(k) for k in
+                        ("unit", "page_hard_cap", "child_inflight_cap",
+                         "page_lease_s", "concurrency")):
+                    st.page_book = None
+                st.cfg = cfg
+            st = self.state[name]
+            if cfg.get("unit") == "page":
+                if st.page_book is None:
+                    st.page_book = PageUnitBook(
+                        bucket=name, generation=st.generation,
+                        max_pages=int(cfg["concurrency"]),
+                        page_hard_cap=cfg["page_hard_cap"],
+                        child_inflight_cap=cfg["child_inflight_cap"],
+                        page_lease_s=cfg["page_lease_s"], clock=self._now)
+            else:
+                st.page_book = None
         self.policy_sha256 = canonical_sha256(self.policy)
+
+    def _page_reload_guard(self, pol: dict) -> bool:
+        """Reject semantic changes while a page or page waiter is live."""
+        keys = ("unit", "page_hard_cap", "child_inflight_cap", "page_lease_s",
+                "max_page_waiters", "concurrency")
+        for name, b in self.state.items():
+            new = pol["buckets"].get(name)
+            if new is None:
+                if b.page_book and b.page_book.slots_used:
+                    return False
+                continue
+            if any(b.cfg.get(k) != new.get(k) for k in keys):
+                if ((b.page_book and b.page_book.slots_used)
+                        or any(p.get("_phase") in ("page_open", "page_subresource")
+                               for p in b.permits.values())
+                        or self.wait_q.get(name)):
+                    return False
+        return True
 
     def _retire_bucket(self, name: str):
         """桶從政策消失：轉入退役帳簿、遣散其等待者（bucket_removed）。"""
@@ -372,6 +416,11 @@ class Governor:
                 self.audit.emit("policy_reload_failed", code="restart_required",
                                 detail="server capacity changes require restart")
                 return
+            if not self._page_reload_guard(pol):
+                self._mtime = m
+                self.audit.emit("policy_reload_failed", code="page_sessions_active",
+                                detail="drain page sessions before changing page mode")
+                return
             gate_cfg = pol.get("egress_gate")
             if gate_cfg is not None and isinstance(self.store, NullStore):
                 # 提案 §8：啟用閘需持久層；運行中才冒出閘＝配置錯誤，整檔拒收
@@ -441,10 +490,17 @@ class Governor:
     def _reap_all(self):
         now = self._now()          # l0.2：租約期限與調度同基準（可注入假時鐘）
         for b in list(self.state.values()) + list(self.retired.values()):
+            if b.page_book is not None:
+                for page_id in b.page_book.reap():
+                    self.audit.emit("page_orphan", bucket=b.name,
+                                    page_id=page_id)
             expired = [pid for pid, p in b.permits.items() if p["_deadline"] <= now]
             for pid in expired:
                 p = b.permits.pop(pid)
-                b.active -= 1
+                if p.get("_phase", "per_request") == "per_request":
+                    b.active -= 1
+                elif b.page_book is not None:
+                    b.page_book.settle(p.get("_page_id"), pid)
                 b.violations += 1
                 self._closed_append(b, {"permit_id": pid, "bucket": b.name,
                                         "probe": p["probe"], "reaped": True,
@@ -455,11 +511,18 @@ class Governor:
                     b.active_probe_id = None
                 self.audit.emit("lease_expired", bucket=b.name, permit_id=pid,
                                 trace_id=p.get("trace_id"))
+                if p.get("_phase") == "page_subresource":
+                    self.audit.emit("subresource_lease_expired", bucket=b.name,
+                                    page_id=p.get("_page_id"), permit_id=pid)
                 self.store.append(EV_LXP, b=b.name, id=pid, pr=bool(p["probe"]))
 
     # ---------- 核心：acquire ----------
     def acquire(self, bucket: str, op: str, timeout_s: float = 0.0,
-                trace_id: str | None = None, host: str | None = None) -> dict:
+                trace_id: str | None = None, host: str | None = None,
+                page_id: str | None = None, phase: str | None = None,
+                context_id: str | None = None,
+                top_target_id: str | None = None,
+                page_capability: str | None = None) -> dict:
         if not isinstance(bucket, str):
             raise RpcError("DENY_POLICY", "bad_params", "bucket 需為字串")
         if op is not None and not isinstance(op, str):
@@ -471,6 +534,19 @@ class Governor:
             raise RpcError("DENY_POLICY", "bad_params", "timeout_s 需為 0~3600 的數字")
         if trace_id is not None and not isinstance(trace_id, str):
             raise RpcError("DENY_POLICY", "bad_params", "trace_id 需為字串或 None")
+        phase = phase or "per_request"
+        if phase not in ("per_request", "page_open", "page_subresource"):
+            raise RpcError("DENY_POLICY", "bad_params", "invalid phase")
+        if phase == "per_request" and any(x is not None for x in
+                (page_id, context_id, top_target_id, page_capability)):
+            raise RpcError("DENY_POLICY", "bad_params", "unexpected page fields")
+        if phase != "per_request" and (not isinstance(page_id, str)
+                or not isinstance(context_id, str)
+                or not isinstance(top_target_id, str)
+                or (phase == "page_subresource"
+                    and not isinstance(page_capability, str))
+                or (phase == "page_open" and page_capability is not None)):
+            raise RpcError("DENY_POLICY", "bad_params", "invalid page fields")
         self.reload_if_changed()
         # L0-1（12-18 外部覆核）：域名冊非空＝強制域。客戶端（唯一管道道）
         # 在本地硬閘；daemon 為防衛縱深——凡領證自報 host，host 必須在冊且
@@ -499,6 +575,17 @@ class Governor:
             if b is None:
                 raise RpcError("DENY_POLICY", "unknown_bucket",
                                f"未註冊的桶 {bucket!r}")
+            if phase != "per_request" and b.page_book is None:
+                raise RpcError("DENY_POLICY", "page_unit_not_enabled",
+                               "bucket is not in page mode")
+            page_key = None
+            if phase != "per_request":
+                try:
+                    page_key = PageKey(page_id, bucket, b.generation,
+                                       context_id, top_target_id)
+                except ValueError as exc:
+                    raise RpcError("DENY_POLICY", "bad_params",
+                                   "invalid page binding") from exc
             if self._draining:
                 # 優美關機進行中：不排隊、即刻拒（提案 §3 終態表）
                 return self._deny_result(b, "daemon_shutdown", 0.5, 0.0)
@@ -523,10 +610,15 @@ class Governor:
             if self.wait_q.get(bucket) or older_ready:
                 reason, retry_after = "queued_ahead", 0.5
             else:
-                d = self._try_issue(b, op, trace_id)
+                d = self._try_issue(b, op, trace_id, phase, page_key,
+                                    page_capability)
                 if d.get("permit"):
                     return self._publish(d, b, op, trace_id, now0)
                 reason, retry_after = d["wait"]
+                if phase != "per_request" and reason not in (
+                        "rate_exhausted", "no_slot", "child_wait_for_slot",
+                        "global_rate_exhausted", "queued_ahead"):
+                    return self._deny(b, (reason, retry_after), now0)
                 if budget_out and reason in ("rate_exhausted", "no_slot",
                                              "global_rate_exhausted"):
                     reason = "queued_ahead"    # 較老合格輪次尚在
@@ -539,7 +631,12 @@ class Governor:
                     self.waiters_total >= cap_total
                     or len(self.wait_q.get(bucket, ())) >= cap_bucket):
                 return self._deny(b, ("queue_full", 0.5), now0)
+            if b.page_book is not None and len(self.wait_q.get(bucket, ())) >= int(
+                    b.cfg["max_page_waiters"]):
+                return self._deny(b, ("queue_full", 0.5), now0)
             w = self._enqueue(b, op, trace_id, deadline,
+                              phase=phase, page_key=page_key,
+                              page_capability=page_capability,
                               wait=(reason, retry_after))
             self._notify()
         # ---- 等待迴圈：醒來只讀終態，不二次發證 ----
@@ -609,12 +706,19 @@ class Governor:
             j = self.active_bucket
             visits += 1
             q = self.wait_q.get(j)
-            if not q or not self._locally_eligible(j, now):
+            candidate = None
+            if q:
+                candidate = q[0]
+                if self.state[j].page_book is not None:
+                    candidate = next((w for w in q
+                                      if self._locally_eligible(j, now, w)),
+                                     candidate)
+            if not q or not self._locally_eligible(j, now, candidate):
                 self.remaining_quantum = 0     # 不合格∕空隊：丟棄餘下量子
                 self._finish_visit(j)
                 no_grant_visits.add(j)
                 continue
-            w = q[0]
+            w = candidate
             if now >= w.deadline:
                 self._expire_waiter(w, now)    # 期限與發證同輪：期限贏
                 continue
@@ -664,17 +768,22 @@ class Governor:
                 q = self.wait_q.get(j)
                 if not q:
                     continue
+                # Page-mode children may pass an older rate-blocked page-open;
+                # request-mode buckets retain their exact legacy FIFO.
                 w = q[0]
+                if self.state[j].page_book is not None:
+                    w = next((candidate for candidate in q
+                              if self._locally_eligible(j, now, candidate)), w)
                 if now >= w.deadline:
                     self._expire_waiter(w, now)
                     progressed = True
                     continue
-                if self._locally_eligible(j, now):
+                if self._locally_eligible(j, now, w):
                     self._commit_grant(w, now)
                     grants += 1
                     progressed = True
                 else:
-                    r = self._soft_reason(j, now)
+                    r = self._soft_reason(j, now, w)
                     if r is not None:
                         w.last_reason, w.last_retry = r
         return self.NO_READY_WORK
@@ -689,21 +798,32 @@ class Governor:
             if w.state == "WAITING":
                 by_bucket.setdefault(w.bucket, []).append(w)
         for name, ws in by_bucket.items():
-            r = self._soft_reason(name, now)
-            if r is not None:
-                for w in ws:
+            for w in ws:
+                r = self._soft_reason(name, now, w)
+                if r is not None:
                     w.last_reason, w.last_retry = r
 
-    def _soft_reason(self, name, now):
+    def _soft_reason(self, name, now, w=None):
         """頭部等待者的最新軟性理由（硬阻断由 _deny_queued_hard_blocks 處理）。"""
         b = self.state.get(name)
         if b is None or self._prechecks(b) is not None:
+            return None
+        if w is None:
+            q = self.wait_q.get(name)
+            w = q[0] if q else None
+        if w is not None and w.phase == "page_subresource":
+            try:
+                b.page_book.precheck_child(w.page_key, "precheck",
+                                           w.page_capability)
+            except PageUnitError as exc:
+                return exc.code, 0.05
             return None
         if b.tokens < 1.0:
             rate = float(b.cfg["rate_per_min"]) / 60.0
             ra = (1.0 - b.tokens) / rate if rate > 0 else 0.5
             return "rate_exhausted", max(0.001, ra)
-        if b.active >= int(b.cfg["concurrency"]):
+        page_slots = b.page_book.slots_used if b.page_book else 0
+        if b.active + page_slots >= int(b.cfg["concurrency"]):
             est = float(self.policy.get("lease_s", 3.0))
             if b.permits:
                 try:
@@ -714,24 +834,39 @@ class Governor:
             return "no_slot", est
         return None
 
-    def _locally_eligible(self, name, now):
+    def _locally_eligible(self, name, now, w=None):
         b = self.state.get(name)
         if b is None:
             return False
         self._rollover(b)
         if self._prechecks(b) is not None:
             return False
+        if w is None:
+            q = self.wait_q.get(name)
+            w = q[0] if q else None
+        if w is not None and w.phase == "page_subresource":
+            try:
+                b.page_book.precheck_child(w.page_key, "precheck",
+                                           w.page_capability)
+                return True
+            except PageUnitError:
+                return False
         burst = float(b.cfg["burst"])
         rate = float(b.cfg["rate_per_min"]) / 60.0
         b.tokens = min(burst, b.tokens + max(0.0, now - b.last_refill) * rate)
         b.last_refill = now
-        return b.tokens >= 1.0 and b.active < int(b.cfg["concurrency"])
+        page_slots = b.page_book.slots_used if b.page_book else 0
+        return b.tokens >= 1.0 and (b.active + page_slots
+                                     < int(b.cfg["concurrency"]))
 
-    def _enqueue(self, b, op, trace_id, deadline, wait=None):
+    def _enqueue(self, b, op, trace_id, deadline, wait=None,
+                 phase="per_request", page_key=None, page_capability=None):
         self._seq += 1
         w = Waiter(self._seq, b.name, op, trace_id, deadline, self._now(),
                    last_reason=None if wait is None else wait[0],
-                   last_retry=None if wait is None else wait[1])
+                   last_retry=None if wait is None else wait[1],
+                   phase=phase, page_key=page_key,
+                   page_capability=page_capability)
         self.wait_q.setdefault(b.name, deque()).append(w)
         self.waiter_map[w.seq] = w
         import bisect
@@ -789,6 +924,19 @@ class Governor:
                 continue
             self._rollover(b)
             hard = self._prechecks(b)
+            if hard is None and w.phase == "page_subresource":
+                try:
+                    b.page_book.precheck_child(w.page_key, "precheck",
+                                               w.page_capability)
+                except PageUnitError as exc:
+                    if exc.code != "child_wait_for_slot":
+                        hard = (exc.code, 0.0)
+            if hard is None and w.phase == "page_open":
+                try:
+                    b.page_book.precheck_open(w.page_key, "precheck")
+                except PageUnitError as exc:
+                    if exc.code != "no_page_slot":
+                        hard = (exc.code, 0.0)
             if hard:
                 self._remove_waiter(w, "DENIED")
                 w.result = self._deny_result(b, hard[0], hard[1],
@@ -798,7 +946,14 @@ class Governor:
         b = self.state[w.bucket]
         self._remove_waiter(w, "GRANTED")
         try:
-            permit = self._issue(b, w.op, w.trace_id, probe=False)
+            if b.page_book is not None:
+                decision = self._try_issue(b, w.op, w.trace_id, w.phase,
+                                           w.page_key, w.page_capability)
+                if "permit" not in decision:
+                    raise StateError("corrupt", "page waiter lost eligibility")
+                permit = decision["permit"]
+            else:
+                permit = self._issue(b, w.op, w.trace_id, probe=False)
         except Exception:
             # 寫帳失敗：不發布證、原封回隊，向上抛（fail-closed）
             w.state = "WAITING"
@@ -926,20 +1081,65 @@ class Governor:
             return ("daily_budget", _seconds_to_midnight())
         return None
 
-    def _try_issue(self, b: BucketState, op: str, trace_id) -> dict:
+    def _try_issue(self, b: BucketState, op: str, trace_id,
+                   phase="per_request", page_key=None,
+                   page_capability=None) -> dict:
         now = self._now()
+        half_open_probe = (b.open_until is not None and now >= b.open_until
+                           and not b.cfg["protected"] and not b.give_up)
+        if phase == "page_subresource":
+            try:
+                b.page_book.precheck_child(page_key, uuid.uuid4().hex,
+                                           page_capability)
+            except PageUnitError as exc:
+                if exc.code == "child_wait_for_slot":
+                    return {"wait": (exc.code, 0.05)}
+                if exc.code == "page_hard_cap":
+                    self.audit.emit("page_hard_cap", bucket=b.name,
+                                    page_id=page_key.page_id)
+                return {"wait": (exc.code, 0.0)}
+            # A verified child is exempt from the bucket page token only.
+            # The global gate still charges every actual HTTP request.
+            if self.gate.enabled and not self.gate.can_grant(now):
+                return {"wait": ("global_rate_exhausted",
+                                 self.gate.seconds_to_next(now))}
+            if half_open_probe:
+                b.probe_outstanding = True
+                self.audit.emit("breaker_half_open", bucket=b.name)
+            permit = self._issue(b, op, trace_id, probe=half_open_probe,
+                                 phase=phase, page_key=page_key,
+                                 page_capability=page_capability)
+            if half_open_probe:
+                b.active_probe_id = permit["permit_id"]
+                self.store.append(EV_BRK, b=b.name, ev="halfopen",
+                                  ap=permit["permit_id"])
+            return {"permit": permit}
+        if phase == "page_open":
+            try:
+                b.page_book.precheck_open(page_key, "precheck")
+            except PageUnitError as exc:
+                return {"wait": (exc.code, 0.05)}
         # H1-05 拒證分階段：全局令牌在桶令牌/探測名額之前（SPEC §6.7.3）。
         # 全局無水時不設探測旗、不扣桶令牌——探測名額不白耗。
         if self.gate.enabled and not self.gate.can_grant(now):
             return {"wait": ("global_rate_exhausted",
                              self.gate.seconds_to_next(now))}
-        half_open_probe = (b.open_until is not None and now >= b.open_until
-                           and not b.cfg["protected"] and not b.give_up)
         if half_open_probe:
+            if phase == "page_open":
+                rate = b.cfg["rate_per_min"] / 60.0
+                b.tokens = min(float(b.cfg["burst"]),
+                               b.tokens + max(0.0, now - b.last_refill) * rate)
+                b.last_refill = now
+                if b.tokens < 1.0:
+                    return {"wait": ("rate_exhausted", (1.0 - b.tokens) / rate)}
+                if b.active + b.page_book.slots_used >= int(b.cfg["concurrency"]):
+                    return {"wait": ("no_slot", 0.05)}
+                b.tokens -= 1.0
             b.probe_outstanding = True
             b.opened_at_wall = b.opened_at_wall  # 保留
             self.audit.emit("breaker_half_open", bucket=b.name)
-            permit = self._issue(b, op, trace_id, probe=True, use_token=False)
+            permit = self._issue(b, op, trace_id, probe=True, use_token=False,
+                                 phase=phase, page_key=page_key)
             b.active_probe_id = permit["permit_id"]
             self.store.append(EV_BRK, b=b.name, ev="halfopen",
                               ap=permit["permit_id"])
@@ -949,13 +1149,16 @@ class Governor:
         b.last_refill = now
         if b.tokens < 1.0:
             return {"wait": ("rate_exhausted", (1.0 - b.tokens) / rate)}
-        if b.active >= int(b.cfg["concurrency"]):
+        page_slots = b.page_book.slots_used if b.page_book else 0
+        if b.active + page_slots >= int(b.cfg["concurrency"]):
             earliest = min((p["_deadline"] for p in b.permits.values()), default=now)
             return {"wait": ("no_slot", max(0.05, earliest - now))}
         b.tokens -= 1.0
-        return {"permit": self._issue(b, op, trace_id, probe=False)}
+        return {"permit": self._issue(b, op, trace_id, probe=False,
+                                       phase=phase, page_key=page_key)}
 
-    def _issue(self, b: BucketState, op, trace_id, probe: bool, use_token=True) -> dict:
+    def _issue(self, b: BucketState, op, trace_id, probe: bool, use_token=True,
+               phase="per_request", page_key=None, page_capability=None) -> dict:
         pid = uuid.uuid4().hex
         lease = b.lease_s(self.default_lease())
         now_wall = time.time()
@@ -963,10 +1166,12 @@ class Governor:
                   "trace_id": trace_id, "issued_at": round(now_wall, 3),
                   "expires_at": round(now_wall + lease, 3),
                   "lease_s": lease, "probe": probe,
-                  "_deadline": self._now() + lease}
+                  "_deadline": self._now() + lease,
+                  "_phase": phase, "_page_id": page_key.page_id if page_key else None}
         b.permits[pid] = permit
         self.permit_index[pid] = (b.name, b.generation)   # §9 permit→世代
-        b.active += 1
+        if phase == "per_request":
+            b.active += 1
         b.daily_used += 1
         b.counters["acquired"] += 1
         # H1-05：每張已提交證恰扣全局一次（含探測證）。同鎖窗內已先行
@@ -978,11 +1183,20 @@ class Governor:
             gate_fields = {"e": self.gate.epoch, "g": fx(self.gate.tokens)}
         # H0-02：領證即落盤（tk＝當下桶水位＋換算 wall 的補充基準）
         self.store.append(EV_ACQ, b=b.name, id=pid, p=probe,
+                          ph=phase, pg=page_key.page_id if page_key else None,
                           exp=permit["expires_at"],
                           tk=[round(b.tokens, 6),
                               round(time.time() - (time.monotonic()
                                                    - b.last_refill), 3)],
                           **gate_fields)
+        if phase == "page_open":
+            permit["page_capability"] = b.page_book.commit_open(page_key, pid)
+            self.audit.emit("page_open", bucket=b.name,
+                            page_id=page_key.page_id,
+                            context_id=page_key.context_id,
+                            top_target_id=page_key.top_target_id)
+        elif phase == "page_subresource":
+            b.page_book.commit_child(page_key, pid, page_capability)
         return permit
 
     def _gate_snap(self) -> dict:
@@ -1009,6 +1223,36 @@ class Governor:
                         retry_after_s=out["deny"]["retry_after_s"])
         self.store.append(EV_DEN, b=b.name, **self._gate_snap())
         return out
+
+    def page_control(self, action: str, bucket: str, page_id: str,
+                     context_id: str, top_target_id: str,
+                     page_capability: str) -> dict:
+        if action not in ("close", "heartbeat"):
+            raise RpcError("DENY_POLICY", "bad_params", "invalid page action")
+        self.reload_if_changed()
+        with self.cond:
+            b = self.state.get(bucket)
+            if b is None or b.page_book is None:
+                raise RpcError("DENY_POLICY", "page_unit_not_enabled",
+                               "page mode not enabled")
+            try:
+                key = PageKey(page_id, bucket, b.generation,
+                              context_id, top_target_id)
+                if action == "close":
+                    page = b.page_book.pages.get(page_id)
+                    if page is not None and page.key != key:
+                        raise PageUnitError("page_owner_mismatch")
+                    ok = b.page_book.close(page_id, page_capability)
+                else:
+                    b.page_book.heartbeat(key, page_capability)
+                    ok = True
+            except (ValueError, PageUnitError) as exc:
+                raise RpcError("DENY_POLICY", "bad_page_binding",
+                               str(exc)) from exc
+            self.audit.emit("page_" + action, bucket=bucket, page_id=page_id,
+                            ok=ok)
+            self._notify()
+            return {"ok": ok}
 
     # ---------- 核心：complete ----------
     def complete(self, permit_id: str, outcome: dict | None = None,
@@ -1059,7 +1303,10 @@ class Governor:
                                               rec, hs, error)
             if from_permits:
                 rec = b.permits.pop(permit_id)
-                b.active -= 1
+                if rec.get("_phase", "per_request") == "per_request":
+                    b.active -= 1
+                elif b.page_book is not None:
+                    b.page_book.settle(rec.get("_page_id"), permit_id)
                 late = False
             else:
                 late = True
@@ -1114,7 +1361,10 @@ class Governor:
         """退役世代結案（§9）：late complete 只對其世代結帳，無熔斷語意。"""
         if from_permits:
             rec = dict(b.permits.pop(permit_id), settled=True)
-            b.active -= 1
+            if rec.get("_phase", "per_request") == "per_request":
+                b.active -= 1
+            elif b.page_book is not None:
+                b.page_book.settle(rec.get("_page_id"), permit_id)
             late = False
         else:
             late = True
@@ -1210,7 +1460,10 @@ class Governor:
                                 "probe_outstanding": b.probe_outstanding,
                                 "give_up": b.give_up},
                     "daily": {"used": b.daily_used, "limit": b.cfg.get("daily"), "date": b.date},
-                    "concurrency": {"in_use": b.active, "limit": int(b.cfg["concurrency"])},
+                    "concurrency": {"in_use": b.active + (
+                        b.page_book.slots_used if b.page_book else 0),
+                        "limit": int(b.cfg["concurrency"])},
+                    "pages_open": b.page_book.slots_used if b.page_book else 0,
                     "tokens": round(b.tokens, 3),
                     "violations": b.violations,
                     "counters": dict(b.counters),

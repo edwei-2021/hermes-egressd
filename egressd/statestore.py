@@ -293,7 +293,9 @@ class StateStore:
             "permits": {pid: {"probe": p.get("probe"),
                               "exp_w": p["expires_at"],
                               "trace_id": p.get("trace_id"),
-                              "op": p.get("op")}
+                              "op": p.get("op"),
+                              "phase": p.get("_phase", "per_request"),
+                              "page_id": p.get("_page_id")}
                         for pid, p in b.permits.items()},
             "closed": [dict(r) for r in b.closed],
         }
@@ -522,9 +524,11 @@ class StateStore:
                 "trace_id": p.get("trace_id"), "issued_at": wall,
                 "expires_at": float(p["exp_w"]),
                 "lease_s": lease, "probe": p.get("probe"),
-                "_deadline": mono + max(0.0, float(p["exp_w"]) - wall)}
+                "_deadline": mono + max(0.0, float(p["exp_w"]) - wall),
+                "_phase": p.get("phase", "per_request"),
+                "_page_id": p.get("page_id")}
             gov.permit_index[pid] = (b.name, b.generation)
-        b.active = len(b.permits)
+        b.active = sum(p["_phase"] == "per_request" for p in b.permits.values())
         b.closed = deque(dict(r) for r in s["closed"])   # 手動修剪（§9）
         for r in b.closed:
             gov.permit_index.setdefault(r["permit_id"], (b.name, b.generation))
@@ -550,9 +554,12 @@ class StateStore:
                 "expires_at": float(ev["exp"]),
                 "lease_s": b.lease_s(gov.default_lease()),
                 "probe": ev.get("p"),
-                "_deadline": mono + max(0.0, float(ev["exp"]) - wall)}
+                "_deadline": mono + max(0.0, float(ev["exp"]) - wall),
+                "_phase": ev.get("ph", "per_request"),
+                "_page_id": ev.get("pg")}
             gov.permit_index[pid] = (b.name, b.generation)   # §9 索引重建
-            b.active += 1
+            if ev.get("ph", "per_request") == "per_request":
+                b.active += 1
             b.daily_used += 1
             b.counters["acquired"] += 1
             tk = ev.get("tk")
@@ -586,8 +593,9 @@ class StateStore:
             if ev.get("dup"):
                 return                          # 重複歸證：不計（與 live 一致）
             if pid in b.permits:
-                b.permits.pop(pid)
-                b.active -= 1
+                permit = b.permits.pop(pid)
+                if permit.get("_phase", "per_request") == "per_request":
+                    b.active -= 1
             else:
                 rec = next((r for r in b.closed if r["permit_id"] == pid), None)
                 if rec is not None:
@@ -619,8 +627,9 @@ class StateStore:
                 b.throttles.clear()
         elif t == EV_LXP:
             if ev["id"] in b.permits:
-                b.permits.pop(ev["id"])
-                b.active -= 1
+                permit = b.permits.pop(ev["id"])
+                if permit.get("_phase", "per_request") == "per_request":
+                    b.active -= 1
                 b.violations += 1
                 gov._closed_append(b, {"permit_id": ev["id"], "bucket": b.name,
                                        "probe": bool(ev.get("pr")),

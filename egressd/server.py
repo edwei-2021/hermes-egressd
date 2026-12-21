@@ -31,7 +31,7 @@ from .statestore import StateError
 from . import __version__
 
 DATA_METHODS = {"acquire", "complete", "state", "domains", "health",
-                "gate_state"}
+                "gate_state", "page_close", "page_heartbeat"}
 ADMIN_METHODS = {"breaker_reset", "shutdown", "policy_get", "health"}
 KNOWN_METHODS = DATA_METHODS | ADMIN_METHODS
 _WRITE_DEADLINE_S = 5.0
@@ -276,7 +276,16 @@ class Daemon:
             return g.acquire(params.get("bucket"), params.get("op"),
                              params.get("timeout",
                                         params.get("timeout_s", 0)),
-                             params.get("trace_id"), params.get("host"))
+                             params.get("trace_id"), params.get("host"),
+                             params.get("page_id"), params.get("phase"),
+                             params.get("context_id"), params.get("top_target_id"),
+                             params.get("page_capability"))
+        if method in ("page_close", "page_heartbeat"):
+            return g.page_control("close" if method == "page_close" else "heartbeat",
+                                  params.get("bucket"), params.get("page_id"),
+                                  params.get("context_id"),
+                                  params.get("top_target_id"),
+                                  params.get("page_capability"))
         if method == "complete":
             return g.complete(params.get("permit_id"), params.get("outcome"),
                               params.get("error"))

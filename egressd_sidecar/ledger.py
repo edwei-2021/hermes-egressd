@@ -47,7 +47,9 @@ class PairingLedger:
         self._acquire_tasks: set[asyncio.Task] = set()
 
     async def acquire(self, key: Hashable, context: str, url: str,
-                      op: str, *, timeout_s: float = 0.0) -> Grant:
+                      op: str, *, timeout_s: float = 0.0,
+                      phase="per_request", page_id=None,
+                      top_target_id=None, page_capability=None) -> Grant:
         """Claim one slot before any RPC. Return only after a durable grant.
 
         The caller MUST NOT continue the paused browser request until this
@@ -76,8 +78,14 @@ class PairingLedger:
             bucket = await self.gov.bucket_for(url)
             # L0-1（12-18）：目的地 host 隨領證送 daemon 做第二道域閘
             host = (urlparse(url).hostname or "").lower() or None
+            if phase == "per_request":
+                return await self.gov.acquire(bucket, op, str(key), timeout_s,
+                                              host=host)
             return await self.gov.acquire(bucket, op, str(key), timeout_s,
-                                          host=host)
+                                          host=host, phase=phase, page_id=page_id,
+                                          context_id=context,
+                                          top_target_id=top_target_id,
+                                          page_capability=page_capability)
 
         started = self.clock()
         task = asyncio.create_task(perform())
@@ -113,6 +121,11 @@ class PairingLedger:
             finally:
                 raise asyncio.CancelledError
         return grant
+
+    async def grant_for(self, key: Hashable) -> Grant | None:
+        async with self._lock:
+            entry = self._entries.get(key)
+            return entry.grant if entry is not None else None
 
     async def quiesce(self, *, timeout_s: float = 75.0) -> None:
         """Stop admission and await all claims, including their cancellation settlement.
