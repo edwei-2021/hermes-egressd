@@ -25,7 +25,7 @@ from collections import deque
 
 from . import __version__, INTERFACE_VERSION
 from .policy import (load as policy_load, PolicyError,
-                     canonical_sha256, explicit_server)
+                     canonical_sha256, explicit_server, host_to_ascii)
 from .gate import GateState, fx
 from .statestore import (NullStore, StateError, StateStore,          # noqa: F401 再匯出 StateError
                          EV_ACQ, EV_BRK, EV_CMP, EV_DEN, EV_LXP, EV_THR)
@@ -34,7 +34,14 @@ from .pageunit import PageKey, PageUnitBook, PageUnitError
 
 def _match_domain(domains: dict, host: str) -> str | None:
     """域名冊最長後綴比對（與客戶端∕governor 同語意）：完全相符優先，
-    否則 *.父域取最長。回桶名或 None（L0-1，12-18）。"""
+    否則 *.父域取最長。回桶名或 None（L0-1，12-18）。
+
+    比對前 host 經 host_to_ascii 正規化（與登記端同一函數，Ed 12-21 裁定
+    配套）；無法正規化＝未在册（fail-closed，維持裁 (b) 的拒發語意）。
+    """
+    host = host_to_ascii(host or "")
+    if host is None:
+        return None
     if host in domains:
         return domains[host]
     best: tuple[int, str] | None = None

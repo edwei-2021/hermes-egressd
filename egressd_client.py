@@ -24,6 +24,8 @@ from urllib.parse import urlparse, urljoin
 
 import requests
 
+from egressd.policy import host_to_ascii   # 域名正規化單一來源（SPEC §5）
+
 
 class EgressError(Exception):
     class_ = "RETRY_AFTER"
@@ -136,11 +138,12 @@ class EgressClient:
         return best[1] if best else None
 
     def infer_bucket(self, url: str) -> str:
-        host = (urlparse(url).hostname or "").lower()
+        raw = urlparse(url).hostname or ""
+        host = host_to_ascii(raw)      # 與 daemon 登記端同一正規化（SPEC §5）
         domains = self._load_domains()
-        mapped = self._match(domains, host)
+        mapped = self._match(domains, host) if host is not None else None
         if mapped is None:
-            raise EgressPolicy("no_bucket_map", f"{host!r} 不在域名冊，拒絕發出請求")
+            raise EgressPolicy("no_bucket_map", f"{raw!r} 不在域名冊，拒絕發出請求")
         return mapped
 
     def _gate(self, url: str, bucket: str | None) -> tuple[str, str]:
@@ -150,7 +153,8 @@ class EgressClient:
         明示 bucket 通行。域名冊讀不成＝無法確認域：零位元組發出，
         fail-closed 掛 UNCERTAIN（§6.7.8 同族，寧可不做，不可越界）。
         回 (桶, host)；host 一律隨 acquire 送 daemon 做第二道閘。"""
-        host = (urlparse(url).hostname or "").lower()
+        raw = urlparse(url).hostname or ""
+        host = host_to_ascii(raw)     # 與 daemon 登記端同一正規化（SPEC §5）
         if bucket is None and not self.auto_bucket:
             raise EgressPolicy("no_bucket", "infer_bucket=False 時必須明示 bucket")
         try:
@@ -159,7 +163,9 @@ class EgressClient:
             raise EgressAcquireUncertain(
                 "acquire_uncertain",
                 f"域名冊查驗未完成，不得發出請求：{e}") from e
-        mapped = self._match(domains, host)
+        mapped = self._match(domains, host) if host is not None else None
+        if host is None:
+            raise EgressPolicy("no_bucket_map", f"{raw!r} 無法正規化，拒絕發出請求")
         if bucket is None:
             if mapped is None:
                 raise EgressPolicy("no_bucket_map", f"{host!r} 不在域名冊，拒絕發出請求")
