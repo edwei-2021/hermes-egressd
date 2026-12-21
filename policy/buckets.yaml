@@ -45,13 +45,26 @@ buckets:
     # 反爬餘裕。併發≤2＝封锁教訓。日額 5000：5A 單站全重掃 ≈3–4k 筆（1127 頁＋
     # 細節∕API），留 ~25% 餘裕。
   bsinyi:                        # 信義房屋（Ed 11-19 雙源正典的第二源）
-    rate_per_min: 10
+    # G2′ 灰度（Ed 12-21 令「做 原先每天 03:00 的信義爬蟲」）：唯一切頁次制的桶。
+    unit: page
+    rate_per_min: 10             # 頁次制下＝10 頁/分（一頁只扣一顆令牌）
     burst: 3
     concurrency: 2
-    daily: 3000
+    daily: 3000                  # daily 仍每張已提交證計數（誠實記總量，SPEC 計價正典）
     protected: true              # 斷供＝雙源驗證失效，必須人工處置
+    page_hard_cap: 200           # 病態守欄：正常 SPA 頁子資源數十級（591 假站 7、真站推估
+                                 # 30~80），200 遠高於常態、只攔自發迴圈爆走
+    child_inflight_cap: 64       # ≥ Chromium 單頁併發(~25) × 併發頁數(2)＋餘裕；
+                                 # 槽＝瀏覽器佇列的對映像，不是對站的閘（對站的閘
+                                 # 是 rate 頁/分＋daily 誠實總量）。16⇒95 deny、
+                                 # 32⇒109 deny/3頁（12-21 灰度實測，皆子資源、
+                                 # 不傷資料），64 目標 deny≈0
+    page_lease_s: 180            # 擁有權租約 > 單頁最壞載入（導航逾時 60s×3 倍裕）；
+                                 # 過期只失頁權（page_degraded），不误傷
+    max_page_waiters: 32         # 佇列比槽便宜：SPA 開頁瞬間併發子請求可達數十，
+                                 # 排隊不拒絕（child_wait_for_slot 是 wait 不是 deny）
     # 推導：舊鏈每日池掃高峰 ≈10 筆/分（80 頁級＋細節）；日額 3000＝全重掃 ~2k ∕
-    # 留 50% 餘裕。
+    # 留 50% 餘裕。頁次制後速率語意＝頁，daily 語意不變。
   bauction:                      # 司法院法拍系 (judicial.gov.tw 全子站)
     rate_per_min: 6
     burst: 3
