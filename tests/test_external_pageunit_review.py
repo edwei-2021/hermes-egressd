@@ -128,9 +128,6 @@ def test_t1_capability_owner_close_replay_and_no_secret_in_audit(tmp_path):
         r.stop()
 
 
-@pytest.mark.xfail(strict=False, reason=(
-    "58a9608 complete() copies the page_open permit, including its bearer "
-    "page_capability, into BucketState.closed; snapshot serializes closed"))
 def test_t1_page_capability_must_not_persist_in_closed_snapshot(tmp_path):
     r = Rig(tmp_path, durable=True)
     try:
@@ -255,9 +252,6 @@ def test_t3_parallel_reload_storm_never_creates_extra_page_slots(rig):
     assert rig.gov.state_snapshot("site")["pages_open"] == 1
 
 
-@pytest.mark.xfail(strict=False, reason=(
-    "58a9608 resets request_count and audits page_document_reload before "
-    "child-slot admission; a denied reload must not re-arm the cap"))
 def test_t3_denied_reload_must_not_rearm_hard_cap(rig):
     first = rig.acquire("page_open")["permit"]
     cap = first["page_capability"]
@@ -278,9 +272,6 @@ def test_t3_denied_reload_must_not_rearm_hard_cap(rig):
     assert rig.acquire("page_subresource", cap=cap)["deny"]["reason"] == "page_hard_cap"
 
 
-@pytest.mark.xfail(strict=False, reason=(
-    "58a9608 resets request_count and audits page_document_reload before "
-    "the global gate rejects a page_reload with no remaining credit"))
 def test_t3_global_gate_denied_reload_must_not_rearm_cap(tmp_path):
     cfg = policy(cap=2)
     cfg["egress_gate"] = {"rate_per_min": .0001, "burst": 2}

@@ -537,6 +537,11 @@ class ManagedBrowser:
         A child arriving while the main document waits for a permit remains
         paused at Fetch. It must never be released without the open capability.
         """
+        if not self.page_unit:
+            # R3（外部覆核 12-21）：sidecar 自身是第二道閘。上層未明確啟用
+            # 頁次制時，即使有人把 YAML 桶切成 unit: page，也一律走原
+            # per-request 路徑——page phase 只可能出自 page_unit=True。
+            return
         bucket = await self.gate.ledger.gov.bucket_for(req.url)
         page_enabled = await self.gate.ledger.gov.page_enabled(bucket)
         if not page_enabled:

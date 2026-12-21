@@ -297,7 +297,8 @@ class StateStore:
                               "phase": p.get("_phase", "per_request"),
                               "page_id": p.get("_page_id")}
                         for pid, p in b.permits.items()},
-            "closed": [dict(r) for r in b.closed],
+            "closed": [{k: v for k, v in r.items() if k != "page_capability"}
+                       for r in b.closed],   # R1 防衛深度：bearer 不落盤
         }
 
     def _serialize_gate(self, gov, mono: float, wall: float):
@@ -531,6 +532,7 @@ class StateStore:
         b.active = sum(p["_phase"] == "per_request" for p in b.permits.values())
         b.closed = deque(dict(r) for r in s["closed"])   # 手動修剪（§9）
         for r in b.closed:
+            r.pop("page_capability", None)   # R1：舊快照消毒（bearer 不得持久化）
             gov.permit_index.setdefault(r["permit_id"], (b.name, b.generation))
 
     def _apply_event(self, gov, ev):

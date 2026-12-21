@@ -105,7 +105,8 @@ class PageUnitBook:
         return capability
 
     def precheck_child(self, key: PageKey, permit_id: str,
-                       capability: str) -> None:
+                       capability: str, *,
+                       enforce_hard_cap: bool = True) -> None:
         self._binding(key)
         p = self.pages.get(key.page_id)
         if p is None:
@@ -119,7 +120,7 @@ class PageUnitBook:
             raise PageUnitError("page_expired")
         if not permit_id or permit_id in p.permits:
             raise PageUnitError("duplicate_or_missing_permit")
-        if p.request_count >= self.page_hard_cap:
+        if enforce_hard_cap and p.request_count >= self.page_hard_cap:
             raise PageUnitError("page_hard_cap")
         if sum(phase == "child" for phase in p.permits.values()) >= self.child_inflight_cap:
             # Queue this child at the existing admission boundary; do not
@@ -134,11 +135,10 @@ class PageUnitBook:
         p.request_count += 1
         p.permits[permit_id] = "child"
 
-    def reload_document(self, key: PageKey, capability: str) -> None:
-        """同址重載＝同一頁次，但 hard cap 按「一次文件載入」重設計數
-        （Ed 12-21 定案 (b)：頁次帳不变，防跑飛上限只管單次載入）。
-        新的主文件請求本身在隨後的 commit_child 計為新文件的第一筆；
-        daily／桶代幣／在途 child permits 一律不受影響。"""
+    def check_reload(self, key: PageKey, capability: str) -> None:
+        """無副作用的擁有者校驗（外部覆核 R2，12-21）：同址重載須先過
+        本關，再經 child 槽／全域閘准入，才由 commit_reload 重設。
+        刻意不查 hard cap——(b) 的意義就是讓重載重新起算。"""
         self._binding(key)
         p = self.pages.get(key.page_id)
         if p is None:
@@ -150,7 +150,15 @@ class PageUnitBook:
             raise PageUnitError("invalid_page_capability")
         if p.closing or p.deadline <= self.clock():
             raise PageUnitError("page_expired")
-        p.request_count = 0
+
+    def commit_reload(self, key: PageKey) -> None:
+        """(b) 語意（Ed 12-21）：hard cap 按一次文件載入重設計數；頁次帳
+        不变，新主文件請求由隨後的 commit_child 計為新文件第一筆；
+        daily／桶代幣／在途 child permits 不受影響。呼叫端必須已過
+        check_reload 與准入閘，且與發證同一把 governor 鎖。"""
+        p = self.pages.get(key.page_id)
+        if p is not None and p.key == key:
+            p.request_count = 0
 
     def settle(self, page_id: str, permit_id: str) -> bool:
         """Idempotent request settlement; returns False on duplicate/unknown."""

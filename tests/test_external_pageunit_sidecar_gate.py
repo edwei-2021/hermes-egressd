@@ -11,10 +11,6 @@ from pathlib import Path
 import pytest
 
 
-@pytest.mark.xfail(strict=False, reason=(
-    "58a9608 _classify_paused checks bucket page mode but not self.page_unit; "
-    "Page.frameNavigated from diagnostics can fill main_frame_id even when "
-    "the sidecar gate is disabled"))
 def test_sidecar_page_unit_false_must_never_emit_page_open():
     repo = Path(__file__).resolve().parents[1]
     script = r'''
