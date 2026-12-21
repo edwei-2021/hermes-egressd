@@ -134,6 +134,24 @@ class PageUnitBook:
         p.request_count += 1
         p.permits[permit_id] = "child"
 
+    def reload_document(self, key: PageKey, capability: str) -> None:
+        """同址重載＝同一頁次，但 hard cap 按「一次文件載入」重設計數
+        （Ed 12-21 定案 (b)：頁次帳不变，防跑飛上限只管單次載入）。
+        新的主文件請求本身在隨後的 commit_child 計為新文件的第一筆；
+        daily／桶代幣／在途 child permits 一律不受影響。"""
+        self._binding(key)
+        p = self.pages.get(key.page_id)
+        if p is None:
+            raise PageUnitError("unknown_page")
+        if p.key != key:
+            raise PageUnitError("page_owner_mismatch")
+        if (not isinstance(capability, str) or not capability
+                or not secrets.compare_digest(p.capability, capability)):
+            raise PageUnitError("invalid_page_capability")
+        if p.closing or p.deadline <= self.clock():
+            raise PageUnitError("page_expired")
+        p.request_count = 0
+
     def settle(self, page_id: str, permit_id: str) -> bool:
         """Idempotent request settlement; returns False on duplicate/unknown."""
         p = self.pages.get(page_id)

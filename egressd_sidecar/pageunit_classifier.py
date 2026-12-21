@@ -141,7 +141,9 @@ class Classifier:
                 self.redirects[(session_id, fetch_id)] = old.page_id
                 if isinstance(netid, str):
                     self.network_lineage[(session_id, netid)] = old.page_id
-                return self._child_decision(old)
+                # 同址重載＝同頁次，但這是**新一次文件載入**：hard cap
+                # 由 daemon 以 page_reload phase 重設計數（Ed 12-21 (b)）。
+                return self._child_decision(old, reload=True)
         if is_top_document:
             # A genuinely changed main address starts a fresh page epoch.
             closing = ((old.page_id, old.capability) if old and old.capability
@@ -177,11 +179,12 @@ class Classifier:
         return Decision("per_request", reason="different_bucket_or_page")
 
     @staticmethod
-    def _child_decision(page: _Page) -> Decision:
+    def _child_decision(page: _Page, reload: bool = False) -> Decision:
         if page.state == "opening":
             return Decision("defer", page.page_id, page.target_id,
                             page.context_id, reason="await_page_open")
-        return Decision("page_subresource", page.page_id, page.target_id,
+        return Decision("page_reload" if reload else "page_subresource",
+                        page.page_id, page.target_id,
                         page.context_id, page.capability)
 
     def commit_open(self, top_target_id: str, page_id: str,
