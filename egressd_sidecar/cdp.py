@@ -171,11 +171,19 @@ class ManagedBrowser:
     def __init__(self, conn: CDPConnection, browser_proc, gate, registry,
                  *, log=None, acquire_timeout_s: float = 0.0,
                  on_event: Callable[[dict], None] | None = None,
-                 page_unit: bool = False):
+                 page_unit: bool = False,
+                 block_resource_types=None):
         # page_unit：只有上層明確要頁次制時才掛 Page.enable＋getFrameTree。
         # 預設 False ＝ attach 流量與 baseline 逐呼叫相同（B6 邊界政策守則：
         # 無必要不對真站加 CDP 呼叫）。
         self.page_unit = page_unit
+        # block_resource_types：資料抓取型客戶端宣告「這些資源類型根本不必
+        # 出門」（如 Image/Font/Media）。在攔截最前段就地 failRequest——不
+        # 進佇列、不領證、不計費（請求從未發生，計它＝帳不誠實）。預設
+        # None＝不過濾，既有呼叫逐位元組相同。Document 永不擋（擋掉頁面
+        # 本體不是省資源，是自傷）。
+        self._block_types = frozenset(block_resource_types or ())
+        self.blocked_count = 0
         self.conn = conn
         self.proc = browser_proc
         self.gate = gate
@@ -218,6 +226,7 @@ class ManagedBrowser:
                      extra_args=(), log=None,
                      acquire_timeout_s: float = 0.0,
                      page_unit: bool = False,
+                     block_resource_types=None,
                      on_event: Callable[[dict], None] | None = None
                      ) -> "ManagedBrowser":
         udd = os.path.mkdtemp(prefix="managed_chrome_") \
@@ -260,7 +269,8 @@ class ManagedBrowser:
             conn = await CDPConnection.connect(_browser_ws_url(port))
             mb = cls(conn, proc, gate, registry, log=log,
                      acquire_timeout_s=acquire_timeout_s,
-                     page_unit=page_unit, on_event=on_event)
+                     page_unit=page_unit, on_event=on_event,
+                     block_resource_types=block_resource_types)
             conn.on("Target.attachedToTarget", mb._on_attached)
             conn.on("Target.detachedFromTarget", mb._on_detached)
             conn.on("Page.loadEventFired", mb._on_load)
@@ -660,6 +670,18 @@ class ManagedBrowser:
             self._diagnostic_incomplete = True
 
     async def _on_paused(self, params, sid):
+        rtype = params.get("resourceType")
+        if (self._block_types and rtype in self._block_types
+                and rtype != "Document"):
+            # 客戶端宣告不必出門的資源：在領證與帳務之前就地拒絕。請求從未
+            # 發生→不進 daily、不佔 child 槽、不產生 deny（帳務只記真發生的
+            # 事）。用正字 failRequest（Chromium 160 實測無 failEarlyRequest）。
+            await self.conn.send("Fetch.failRequest", {
+                "requestId": params["requestId"],
+                "errorReason": "BlockedByClient"}, session_id=sid)
+            self.blocked_count += 1
+            self.log("subresource_blocked", rtype=rtype)
+            return
         key = (sid, params["requestId"])
         self._by_request[(sid, params["requestId"])] = key
         netid = params.get("networkId")
