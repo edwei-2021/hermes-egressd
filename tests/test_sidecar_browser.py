@@ -101,7 +101,8 @@ class Site(BaseHTTPRequestHandler):
         return self._send(200, b"ok")
 
 
-async def build_stack(tmp_path, *, policy=None, lease_s=None, on_event=None):
+async def build_stack(tmp_path, *, policy=None, lease_s=None, on_event=None,
+                      launch_kwargs=None):
     site = ThreadingHTTPServer(("127.0.0.1", 0), Site)
     threading.Thread(target=site.serve_forever, daemon=True).start()
     stack = {"site": site, "site_port": site.server_address[1]}
@@ -120,7 +121,8 @@ async def build_stack(tmp_path, *, policy=None, lease_s=None, on_event=None):
     mb = await ManagedBrowser.launch(
         gate, registry, port, executable=chromium_exe(),
         log=lambda ev, **f: sidelog.append((ev, f)),
-        **({"on_event": on_event} if on_event is not None else {}))
+        **({"on_event": on_event} if on_event is not None else {}),
+        **(launch_kwargs or {}))
     stack.update(gov=gov, registry=registry, proxy=proxy, pxlog=pxlog,
                  ledger=ledger, gate=gate, mb=mb, sidelog=sidelog)
 
@@ -435,3 +437,24 @@ def test_e10_evaluate_value_and_js_error(tmp_path):
         finally:
             await s["cleanup"]()
     asyncio.run(main())
+
+
+def test_launch_passes_page_unit(tmp_path):
+    # F1：launch() 必須透傳 page_unit——生產路徑（L4）只經 launch 建瀏覽器，
+    # 缺這個引數頁次制在生產上根本打不開。預設仍須為 False（零行為變更）。
+    async def main():
+        s = await build_stack(Path(d1), launch_kwargs={"page_unit": True})
+        try:
+            assert s["mb"].page_unit is True
+        finally:
+            await s["cleanup"]()
+        s2 = await build_stack(Path(d2))
+        try:
+            assert s2["mb"].page_unit is False
+        finally:
+            await s2["cleanup"]()
+    # AF_UNIX 路徑上限 108 字元：daemon socket 必須放短目錄，不能用 pytest tmp_path 再巢狀
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="pu1", dir="/tmp") as d1, \
+            tempfile.TemporaryDirectory(prefix="pu2", dir="/tmp") as d2:
+        asyncio.run(main())

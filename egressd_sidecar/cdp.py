@@ -217,6 +217,7 @@ class ManagedBrowser:
                      *, executable: str, headless: bool = True,
                      extra_args=(), log=None,
                      acquire_timeout_s: float = 0.0,
+                     page_unit: bool = False,
                      on_event: Callable[[dict], None] | None = None
                      ) -> "ManagedBrowser":
         udd = os.path.mkdtemp(prefix="managed_chrome_") \
@@ -258,7 +259,8 @@ class ManagedBrowser:
                 raise RuntimeError("讀不到 DevToolsActivePort")
             conn = await CDPConnection.connect(_browser_ws_url(port))
             mb = cls(conn, proc, gate, registry, log=log,
-                     acquire_timeout_s=acquire_timeout_s, on_event=on_event)
+                     acquire_timeout_s=acquire_timeout_s,
+                     page_unit=page_unit, on_event=on_event)
             conn.on("Target.attachedToTarget", mb._on_attached)
             conn.on("Target.detachedFromTarget", mb._on_detached)
             conn.on("Page.loadEventFired", mb._on_load)
