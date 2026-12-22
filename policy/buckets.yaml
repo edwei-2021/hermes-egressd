@@ -77,9 +77,10 @@ buckets:
     rate_per_min: 6
     burst: 3
     concurrency: 1
-    daily: 300
-    # 推導：清單 22 縣市 × 每日 1 輪＋詳情補充 ≤150/日，2 倍餘裕 300；
-    # 與 bauction 分開＝第三方偶發 403 不得熔斷官方 protected 線。
+    daily: 600
+    # 推導（12-22 改，Ed 令全量）：台北市全量列舉 fuse 250 頁＋watch 詳情補充
+    # ≤50/日＋重試與跨日重跑 2 倍餘裕 → 600；速率 6/分不動——「不被擋」靠速率，
+    # 放開的是日額度。與 bauction 分開＝第三方偶發 403 不得熔斷官方 protected 線。
   bmoj:                          # 法務部行政執行署∕資產促銷中心 (moi.gov.tw)
     rate_per_min: 6
     burst: 2
