@@ -46,6 +46,9 @@ def host_to_ascii(host: str) -> str | None:
 DEFAULT_BREAKER = {
     "window_s": 60.0,     # 觀測窗：窗內 throttle(429) 次數達 trip_count 即熔斷
     "trip_count": 2,
+    "forbidden_window_s": 600.0,  # 403 獨立觀察窗（Ed 12-22 定案）：被標記是身分訊號、
+    "forbidden_trip_count": 3,    # 常為間發，不與 429 共窗；窗內 3 次即斷（12-22 案例：
+                                  # 46×403 只記帳不熔斷，首 403 後又發 50 筆）
     "base_s": 21600.0,    # 首次熔斷冷卻（6h，Ed 12-13 定案）
     "max_s": 172800.0,    # 冷卻指數上限（48h，到頂即「放棄」，待人工 reset）
     "jitter": 0.2,        # 冷卻加註 0~jitter 比例的隨機亂數，防同步重試風暴
@@ -57,7 +60,8 @@ BUCKET_KEYS = {"rate_per_min", "burst", "concurrency", "daily",
                "protected", "lease_s", "breaker", "gate_weight",
                "unit", "page_hard_cap", "child_inflight_cap", "page_lease_s",
                "max_page_waiters"}
-BREAKER_KEYS = {"window_s", "trip_count", "base_s", "max_s", "jitter"}
+BREAKER_KEYS = {"window_s", "trip_count", "forbidden_window_s",
+                "forbidden_trip_count", "base_s", "max_s", "jitter"}
 # l0.2（H1-05）：全域閘與服務面容量（正典：SPEC §6.7.2／提案 §2）
 GATE_KEYS = {"rate_per_min", "burst", "max_waiters_total",
              "max_waiters_per_bucket"}
@@ -154,6 +158,10 @@ def _validate_breaker(d, where):
             raise PolicyError(f"{where}: 未知鍵 {k!r}")
     if "window_s" in d: _num(d["window_s"], 0.1, 86400, f"{where}.window_s")
     if "trip_count" in d: _num(d["trip_count"], 1, 10000, f"{where}.trip_count", integer=True)
+    if "forbidden_window_s" in d:
+        _num(d["forbidden_window_s"], 0.1, 86400, f"{where}.forbidden_window_s")
+    if "forbidden_trip_count" in d:
+        _num(d["forbidden_trip_count"], 1, 10000, f"{where}.forbidden_trip_count", integer=True)
     if "base_s" in d: _num(d["base_s"], 0.05, 7 * 86400, f"{where}.base_s")
     if "max_s" in d: _num(d["max_s"], 0.05, 30 * 86400, f"{where}.max_s")
     if "jitter" in d: _num(d["jitter"], 0.0, 1.0, f"{where}.jitter", hi_exclusive=True)
