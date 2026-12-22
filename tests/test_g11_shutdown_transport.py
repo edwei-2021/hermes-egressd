@@ -112,7 +112,11 @@ class ShutdownTransport(unittest.TestCase):
         pol = base_policy()
         buckets = json.loads(json.dumps(pol["buckets"]))
         proto = buckets["fixture"]
-        for i in range(1500):
+        # 桶數選在「回應 > UDS 緩衝（~212KB）且 < 1MB 回應上限」的帶內：
+        # 每桶 state 回應 ~630–830B（隨計數器欄位演進浮動，12-22 403 計數器教訓），
+        # 800 桶 ≈ 0.5–0.7MB 兩版皆落在帶內；1500 桶在計數器加欄後會撞上限
+        # （>1MB ⇒ response_too_large 小回覆 ⇒ 排空秒完成 ⇒ 本測情境失效）。
+        for i in range(800):
             buckets[f"b{i:04d}"] = dict(proto)
         pol["buckets"] = buckets
         d = self.daemon(policy=pol)
