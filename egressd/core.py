@@ -83,6 +83,7 @@ class BucketState:
         self.date = _today()
         self.daily_used = 0
         self.throttles: deque = deque()              # 最近 429 時刻（window 內計數）
+        self.forbidden: deque = deque()              # 最近 403 時刻（forbidden_window_s 內計數）
         self.level = 0                               # 熔斷層級（0=未熔斷）
         self.open_until: float | None = None         # 熔斷開啟至（monotonic）
         self.opened_at_wall: float | None = None
@@ -91,7 +92,7 @@ class BucketState:
         self.give_up = False                      # 冷卻到 max_s 頂＝停探測等人工（H1-02）
         self.violations = 0
         self.counters = {"acquired": 0, "denied": 0, "throttle": 0,
-                         "completed": 0, "errors": 0}
+                         "completed": 0, "errors": 0, "forbidden": 0}
 
     def lease_s(self, default_lease: float) -> float:
         return float(self.cfg.get("lease_s", default_lease))
@@ -1360,6 +1361,8 @@ class Governor:
                     b.counters["errors"] += 1
                 elif hs == 429:
                     b.counters["throttle"] += 1
+                elif hs == 403:
+                    b.counters["forbidden"] += 1
                 elif hs is not None and hs >= 500:
                     b.counters["errors"] += 1
                 self.audit.emit("probe_stale", bucket=b.name, permit_id=permit_id,
@@ -1372,6 +1375,8 @@ class Governor:
                     self._close_breaker(b, via="probe_error")
             elif hs == 429:
                 self._on_throttle(b, probe)
+            elif hs == 403:
+                self._on_forbidden(b, probe)
             elif hs >= 500:
                 b.counters["errors"] += 1
                 if probe:
@@ -1412,6 +1417,8 @@ class Governor:
             b.counters["errors"] += 1
         elif hs == 429:
             b.counters["throttle"] += 1
+        elif hs == 403:
+            b.counters["forbidden"] += 1
         elif hs is not None and hs >= 500:
             b.counters["errors"] += 1
         self.audit.emit("complete", bucket=b.name, permit_id=permit_id,
@@ -1435,6 +1442,25 @@ class Governor:
         if b.open_until is None and len(b.throttles) >= int(b.cfg["breaker"]["trip_count"]):
             self._open_breaker(b, reason="trip")
 
+    def _on_forbidden(self, b: BucketState, probe: bool):
+        """403＝被標記/擋（身分訊號，非限速訊號），獨立觀察窗熔斷（Ed 12-22 定案）。
+        12-22 實證：591 被標 46×403，舊邏輯只記帳不熔斷，首次 403 後又發 50 筆。
+        403 常為間發（不一定落在同一 60s 限速窗），故用 forbidden_window_s 另記帳；
+        冷卻階梯與 429 共用（protected 桶照舊 fail-closed 等人工 reset）。"""
+        now = self._now()
+        b.counters["forbidden"] += 1
+        self.store.append(EV_THR, b=b.name, mark="f")
+        if probe:
+            self._open_breaker(b, reason="probe_403")   # 探測即被標：回熔斷，升級冷卻
+            return
+        w = b.cfg["breaker"]["forbidden_window_s"]
+        b.forbidden.append(now)
+        while b.forbidden and b.forbidden[0] < now - w:
+            b.forbidden.popleft()
+        if b.open_until is None and \
+                len(b.forbidden) >= int(b.cfg["breaker"]["forbidden_trip_count"]):
+            self._open_breaker(b, reason="forbidden_403")
+
     def _open_breaker(self, b: BucketState, reason: str):
         br = b.cfg["breaker"]
         b.level += 1
@@ -1448,6 +1474,7 @@ class Governor:
         b.probe_outstanding = False
         b.active_probe_id = None
         b.throttles.clear()
+        b.forbidden.clear()
         self.audit.emit("breaker_open", bucket=b.name, level=b.level,
                         cooldown_s=round(cooldown, 3), reason=reason,
                         give_up=b.give_up)
@@ -1465,6 +1492,7 @@ class Governor:
         b.active_probe_id = None
         b.give_up = False
         b.throttles.clear()
+        b.forbidden.clear()
         self.store.append(EV_BRK, b=b.name, ev="close", via=via)
         self._notify()
 
