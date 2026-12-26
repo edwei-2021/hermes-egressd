@@ -17,7 +17,8 @@ def _fb_daemon(daemon_factory, name="fb", protected=False, **cfg_extra):
     br = {"window_s": 60, "trip_count": 2, "base_s": 1.0, "max_s": 8.0,
           "jitter": 0, "forbidden_window_s": 600, "forbidden_trip_count": 3}
     br.update(cfg_extra.pop("breaker", {}))
-    cfg = {"rate_per_min": 60000, "burst": 50, "concurrency": 4, "breaker": br}
+    cfg = {"rate_per_min": 60000, "burst": 50, "concurrency": 4,
+           "lease_s": 30, "breaker": br}
     if protected:
         cfg["protected"] = True
     cfg.update(cfg_extra)
