@@ -28,7 +28,8 @@ from .policy import (load as policy_load, PolicyError,
                      canonical_sha256, explicit_server, host_to_ascii)
 from .gate import GateState, fx
 from .statestore import (NullStore, StateError, StateStore,          # noqa: F401 再匯出 StateError
-                         EV_ACQ, EV_BRK, EV_CMP, EV_DEN, EV_LXP, EV_THR)
+                         EV_ACQ, EV_BRK, EV_CMP, EV_DEN, EV_LXP, EV_THR,
+                         SOFT_REARM_S)
 from .pageunit import PageKey, PageUnitBook, PageUnitError
 
 
@@ -90,6 +91,11 @@ class BucketState:
         self.probe_outstanding = False
         self.active_probe_id: str | None = None   # 唯一有效探測證（H0-01）
         self.give_up = False                      # 冷卻到 max_s 頂＝停探測等人工（H1-02）
+        # ---- 兩級 403 冷卻＋人類節拍（Ed 12-26 定案）----
+        self.soft_open = False        # 当前開閘是否「板凳級」軟熔斷（可倒數∕探測）
+        self.soft_used_until: float | None = None  # 軟熔斷已用名額有效期至（mono）；
+                                                   # 窗內再 403 → 直接硬鎖階梯
+        self.next_grant_at: float | None = None    # 人類間隔：最早可發證時刻（mono）
         self.violations = 0
         self.counters = {"acquired": 0, "denied": 0, "throttle": 0,
                          "completed": 0, "errors": 0, "forbidden": 0}
@@ -835,6 +841,9 @@ class Governor:
             rate = float(b.cfg["rate_per_min"]) / 60.0
             ra = (1.0 - b.tokens) / rate if rate > 0 else 0.5
             return "rate_exhausted", max(0.001, ra)
+        pw = self._pacing_wait(b, now)
+        if pw > 0:
+            return "rate_exhausted", max(0.001, pw)
         page_slots = b.page_book.slots_used if b.page_book else 0
         if b.active + page_slots >= int(b.cfg["concurrency"]):
             est = float(self.policy.get("lease_s", 3.0))
@@ -870,8 +879,9 @@ class Governor:
         b.tokens = min(burst, b.tokens + max(0.0, now - b.last_refill) * rate)
         b.last_refill = now
         page_slots = b.page_book.slots_used if b.page_book else 0
-        return b.tokens >= 1.0 and (b.active + page_slots
-                                     < int(b.cfg["concurrency"]))
+        return (b.tokens >= 1.0 and (b.active + page_slots
+                < int(b.cfg["concurrency"]))
+                and self._pacing_wait(b, now) <= 0)
 
     def _enqueue(self, b, op, trace_id, deadline, wait=None,
                  phase="per_request", page_key=None, page_capability=None):
@@ -1045,6 +1055,8 @@ class Governor:
                 cands.append(min(p["_deadline"] for p in b.permits.values()))
             if b.open_until is not None:
                 cands.append(b.open_until)
+            if b.next_grant_at is not None and b.next_grant_at > now:
+                cands.append(b.next_grant_at)   # 人類間隔／休息到期準時回場
             if b.cfg.get("daily") and b.daily_used >= b.cfg["daily"]:
                 cands.append(now + _seconds_to_midnight())
         future = [c for c in cands if c > now]
@@ -1085,8 +1097,10 @@ class Governor:
         """回傳 (reason, retry_after_s) 表拒絕；None 表可繼續。"""
         now = self._now()
         if b.open_until is not None:
-            if b.cfg["protected"] or b.give_up:
-                # fail-closed／到頂：一律無倒數，等人工 breaker_reset（H1-02）
+            if ((b.cfg["protected"] and not b.soft_open) or b.give_up):
+                # fail-closed／到頂：一律無倒數，等人工 breaker_reset（H1-02）。
+                # 唯一例外（Ed 12-26 兩級制）：板凳級軟熔斷即使 protected 也開放
+                # 倒數＋半開探測——「見一次 403 就自我降速」不等於整天停擺。
                 return ("breaker_open", -1.0)
             if now < b.open_until:
                 return ("breaker_open", b.open_until - now)
@@ -1101,7 +1115,8 @@ class Governor:
                    page_capability=None) -> dict:
         now = self._now()
         half_open_probe = (b.open_until is not None and now >= b.open_until
-                           and not b.cfg["protected"] and not b.give_up)
+                           and (not b.cfg["protected"] or b.soft_open)
+                           and not b.give_up)
         reload_pending = False
         if phase == "page_reload":
             # (b) 語意（Ed 12-21）：同址重載續用同頁，hard cap 按一次文件
@@ -1177,6 +1192,12 @@ class Governor:
             self.store.append(EV_BRK, b=b.name, ev="halfopen",
                               ap=permit["permit_id"])
             return {"permit": permit}
+        pw = self._pacing_wait(b, now)
+        if pw > 0:
+            # 人類間隔（Ed 12-26「兩次之間也必須有間隔時間」）：上一頁剛翻完，
+            # 現在不發證。傳輸層沿用 rate_exhausted（同類重試語意、舊客戶端
+            # 零改動），「休息中」真相由 pacing_rest 稽核事件區隔。
+            return {"wait": ("rate_exhausted", pw)}
         rate = b.cfg["rate_per_min"] / 60.0
         b.tokens = min(float(b.cfg["burst"]), b.tokens + (now - b.last_refill) * rate)
         b.last_refill = now
@@ -1230,6 +1251,9 @@ class Governor:
                             top_target_id=page_key.top_target_id)
         elif phase == "page_subresource":
             b.page_book.commit_child(page_key, pid, page_capability)
+        if phase in ("per_request", "page_open"):
+            # 人類間隔計費（Ed 12-26）：包含探測證；子資源不計。
+            self._pace_charge(b, self._now())
         return permit
 
     def _gate_snap(self) -> dict:
@@ -1459,11 +1483,44 @@ class Governor:
             b.forbidden.popleft()
         if b.open_until is None and \
                 len(b.forbidden) >= int(b.cfg["breaker"]["forbidden_trip_count"]):
-            self._open_breaker(b, reason="forbidden_403")
+            soft = float(b.cfg["breaker"].get("soft_lock_s", 0.0))
+            if soft > 0 and not b.soft_open and \
+                    (b.soft_used_until is None or now >= b.soft_used_until):
+                # 兩級制（Ed 12-26「見一次 403 就自我降速」）：24h 內首次達標
+                # → 板凳級短冷卻（可倒數、到點半開探測），不進硬鎖階梯。
+                self._open_soft(b)
+            else:
+                self._open_breaker(b, reason="forbidden_403")
+
+    def _open_soft(self, b: BucketState):
+        """板凳級熔斷（Ed 12-26 兩級制第一級）：soft_lock_s 短冷卻、不進階梯
+        （level 不動），protected 桶在此級也開放倒數＋半開探測。開過之後
+        SOFT_REARM_S（24h）內再被標（或探測再 403）→ 直接硬鎖階梯。"""
+        br = b.cfg["breaker"]
+        dur = float(br["soft_lock_s"]) * (
+            1.0 + self.rng.uniform(0.0, float(br["jitter"])))
+        b.open_until = self._now() + dur
+        b.soft_open = True
+        b.soft_used_until = self._now() + SOFT_REARM_S
+        b.opened_at_wall = time.time()
+        b.probe_outstanding = False
+        b.active_probe_id = None
+        b.next_grant_at = None
+        b.throttles.clear()
+        b.forbidden.clear()
+        self.audit.emit("breaker_open", bucket=b.name, level=b.level,
+                        cooldown_s=round(dur, 3), reason="forbidden_403_soft",
+                        give_up=False, soft=True)
+        self.store.append(EV_BRK, b=b.name, ev="open", lvl=b.level,
+                          until_w=round(time.time() + dur, 3),
+                          su_w=round(time.time() + SOFT_REARM_S, 3),
+                          gu=False, soft=1)
+        self._notify()
 
     def _open_breaker(self, b: BucketState, reason: str):
         br = b.cfg["breaker"]
         b.level += 1
+        b.soft_open = False     # 硬鎖覆蓋軟鎖狀態（含 probe_403 升級路徑）
         raw = float(br["base_s"]) * (2 ** (b.level - 1))
         if raw >= float(br["max_s"]):
             b.give_up = True      # 冷卻到頂：之後停自動探測，只准人工 reset（H1-02）
@@ -1473,6 +1530,7 @@ class Governor:
         b.opened_at_wall = time.time()
         b.probe_outstanding = False
         b.active_probe_id = None
+        b.next_grant_at = None
         b.throttles.clear()
         b.forbidden.clear()
         self.audit.emit("breaker_open", bucket=b.name, level=b.level,
@@ -1488,13 +1546,43 @@ class Governor:
             self.audit.emit("breaker_close", bucket=b.name, via=via, level=b.level)
         b.open_until = None
         b.level = 0
+        b.soft_open = False     # 軟鎖名額（soft_used_until）不清：24h 內再犯升硬鎖
         b.probe_outstanding = False
         b.active_probe_id = None
         b.give_up = False
+        b.next_grant_at = None
         b.throttles.clear()
         b.forbidden.clear()
         self.store.append(EV_BRK, b=b.name, ev="close", via=via)
         self._notify()
+
+    # ---------- 人類節拍 pacing（Ed 12-26「兩次之間也必須有間隔時間」） ----------
+    def _pacing_wait(self, b: BucketState, now: float) -> float:
+        """距離下一張「文件級」證還被人類間隔壓住的秒數（0＝可發）。"""
+        if float(b.cfg.get("min_gap_s", 0) or 0) <= 0 or b.next_grant_at is None:
+            return 0.0
+        return max(0.0, b.next_grant_at - now)
+
+    def _pace_charge(self, b: BucketState, now: float):
+        """領證後記帳：下一張證至少再等 gap＝min_gap_s＋U(0, gap_jitter_s)；
+        每 rest_every_n 頁加碼 U(rest_s, rest_s＋rest_jitter_s) 的休息——
+        「看幾頁把手機放下」的節奏，均值可推導＝(gap0＋gj/2)×(1＋rest均/gap均/n)。
+        探測證照樣計費（探測也是對源站真打一次，回場第一頁必須接在探測的
+        間隔之後）；子資源證不計費（伴隨頁面、非另一次翻頁）。"""
+        gap0 = float(b.cfg.get("min_gap_s", 0) or 0)
+        if gap0 <= 0:
+            return
+        gap = gap0 + self.rng.uniform(
+            0.0, float(b.cfg.get("gap_jitter_s", 0) or 0))
+        extra = 0.0
+        n = int(b.cfg.get("rest_every_n", 0) or 0)
+        if n >= 2 and b.daily_used % n == 0:
+            extra = float(b.cfg.get("rest_s", 0) or 0) + self.rng.uniform(
+                0.0, float(b.cfg.get("rest_jitter_s", 0) or 0))
+        b.next_grant_at = now + gap + extra
+        if extra > 0:
+            self.audit.emit("pacing_rest", bucket=b.name, every_n=n,
+                            rest_s=round(extra, 1), daily_used=b.daily_used)
 
     # ---------- 查詢與管理 ----------
     def state_snapshot(self, bucket: str | None = None) -> dict:
@@ -1518,6 +1606,7 @@ class Governor:
                                                     if b.open_until and b.open_until > now else None),
                                 "protected": b.cfg["protected"],
                                 "probe_outstanding": b.probe_outstanding,
+                                "soft_open": b.soft_open,
                                 "give_up": b.give_up},
                     "daily": {"used": b.daily_used, "limit": b.cfg.get("daily"), "date": b.date},
                     "concurrency": {"in_use": b.active + (

@@ -39,6 +39,9 @@ INTENT_NAME = "transition-intent.json"
 EV_ACQ, EV_DEN, EV_CMP, EV_THR, EV_BRK, EV_LXP, EV_GEP = "a", "d", "c", "t", "B", "x", "G"
 
 FSYNC_KINDS = {EV_BRK, EV_GEP}
+# 兩級 403（Ed 12-26 定案）：板凳級軟熔斷用掉後，此秒數窗內再被標 → 直接硬鎖
+# 階梯（一日一個板凳名額）。core 判升級、replay 由 su_w 還原，單一來源在此。
+SOFT_REARM_S = 86_400.0
 COMPACT_LINES = 50_000
 COMPACT_SECS = 900.0
 COMPACT_CHECK_EVERY = 256
@@ -288,6 +291,9 @@ class StateStore:
             "opened_at_w": b.opened_at_wall,
             "probe_out": b.probe_outstanding, "active_probe": b.active_probe_id,
             "give_up": b.give_up, "violations": b.violations,
+            "soft_open": b.soft_open,
+            "soft_used_w": None if b.soft_used_until is None
+                         else wall - (mono - b.soft_used_until),
             "counters": dict(b.counters),
             "throttles_w": [wall - (mono - t) for t in b.throttles],
             "permits": {pid: {"probe": p.get("probe"),
@@ -512,6 +518,8 @@ class StateStore:
         b.probe_outstanding = bool(s["probe_out"])
         b.active_probe_id = s["active_probe"]
         b.give_up = bool(s["give_up"])
+        b.soft_open = bool(s.get("soft_open"))          # 舊快照相容＝False
+        b.soft_used_until = _w2m(mono, wall, s.get("soft_used_w"))
         b.violations = int(s["violations"])
         b.counters.update(s["counters"])
         b.throttles = deque(
@@ -618,6 +626,12 @@ class StateStore:
                 b.give_up = bool(ev.get("gu"))
                 b.probe_outstanding = False
                 b.active_probe_id = None
+                # 軟熔斷（Ed 12-26 兩級制）：soft 旗＋升級窗口一併還原，
+                # 否則重啟後第二次 403 會誤判「首次」再給一次板凳。
+                b.soft_open = bool(ev.get("soft"))
+                b.soft_used_until = (
+                    mono + max(0.0, float(ev["su_w"]) - wall)
+                    if ev.get("soft") else b.soft_used_until)
             elif evk == "halfopen":
                 b.probe_outstanding = True
                 b.active_probe_id = ev["ap"]
@@ -626,6 +640,7 @@ class StateStore:
                 b.open_until, b.opened_at_wall = None, None
                 b.probe_outstanding, b.active_probe_id = False, None
                 b.give_up = False
+                b.soft_open = False   # 名額窗口（soft_used_until）不清
                 b.throttles.clear()
         elif t == EV_LXP:
             if ev["id"] in b.permits:
