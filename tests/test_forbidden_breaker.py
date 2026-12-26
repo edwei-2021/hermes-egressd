@@ -14,7 +14,9 @@ def _fb_daemon(daemon_factory, name="fb", protected=False, **breaker):
     br = {"window_s": 60, "trip_count": 2, "base_s": 1.0, "max_s": 8.0,
           "jitter": 0, "forbidden_window_s": 600, "forbidden_trip_count": 3}
     br.update(breaker)
-    cfg = {"rate_per_min": 60000, "burst": 50, "breaker": br}
+    # lease 30s：共用主機超售時 RPC 排隊可能超過模板預設 3s，permit 被
+    # reaper 誤回收 → complete(403) 丟失 → 窗內計數少 1 不跳闸（CI 偶發根因）。
+    cfg = {"rate_per_min": 60000, "burst": 50, "lease_s": 30, "breaker": br}
     if protected:
         cfg["protected"] = True
     return daemon_factory(policy=base_policy(buckets={name: cfg}))

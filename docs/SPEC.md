@@ -611,3 +611,36 @@ permit 的請求一律**在目的站 I/O 之前失敗**。每張證**恰好結�
 `<-loopback>` 顯式扣除**僅限受控測試設定檔**，且「fixture 有命中而 proxy 無日誌」
 ＝測試失敗。完整驗收閘 E1–E8∕Stage B 修正見審查檔；CI 需釘死 Playwright＋Chromium
 版本並與既有 L0 套件分開跑真瀏覽器案。
+
+## 14. 人類節拍＋兩級 403 熔斷（介面 `l0.2` 向後兼容新增——新欄位全選配、缺省即舊語意，客戶端零改動；Ed 12-26 定案）
+
+緣起（Ed 12-26）：『不要一次抓好幾頁，而是模仿人類動作……每分鐘限制速率，
+兩次之間也必須有間隔時間』＋『見一次 403 就自我降速鎖 6 小時』＋
+『先按照你的建議做看看，三天後檢討效果』。
+
+**節拍（文件級 phase：`per_request`／`page_open`；子資源免、探測免等但計費）**
+- `min_gap_s`＋`gap_jitter_s`：兩張文件級證之間強制隨機間隔
+  （`min_gap ~ min_gap+gap_jitter`）。攔截以既有 `rate_exhausted` 回
+  （上層零改動），實際節奏由 `next_grant_at` 決定並入 `_next_wake`。
+- `rest_every_n`＋`rest_s`＋`rest_jitter_s`：每 n 頁（依發證計數，
+  含探測）加休 `rest_s~rest_s+rest_jitter`，併入下一次 `next_grant_at`，
+  併發稽核 `pacing_rest`。
+- 驗證器：數值域 0~3600（n 為整數）；`rest_every_n=1`（每頁都休＝癱瘓）
+  與「設 `rest_s` 卻無 n≥2」（靜默無效）一律拒絕。
+
+**兩級 403（`breaker.soft_lock_s>0` 啟用；只對需要的桶開）**
+- 滾動 24h（`SOFT_REARM_S`）內第 1 次熔斷級 403 → 板凳級：時長
+  `soft_lock_s(1±jitter)`、`level` 不進階梯；`protected` 桶在板凳級
+  **開放倒數＋到點半開探測**（硬鎖語意不變），探測 200 → 自動回場清帳。
+- 24h 窗內第 2 次、或 HALF_OPEN 探測再被標 → 原硬鎖階梯
+  （6h→12→24→48 到頂人工），`protected` fail-closed 語意不變。
+- 稽核沿用 `breaker_open`，`reason="forbidden_403_soft"`＋`soft=True`。
+- 持久化：快啟新增 `soft_open`/`soft_used_w`（舊快照相容）；`EV_BRK`
+  重播 `soft`/`su_w`——跨重啟板凳不倒退、升級窗口不遺忘。
+- 驗證器：effective `soft_lock_s` 必須 < `base_s`（板凳要比硬鎖短）。
+
+b591 落地值（Ed 12-26 核准）：`rate 1.2/分、burst 1、concurrency 1、
+min_gap 20+60j、rest_every 15 頁休 180+300j、daily 250、
+breaker forbidden_trip_count=1、soft_lock_s=3000`。有效節奏
+≈72 秒/頁 → 250 頁日額 ≈5 小時（10:30 起跑有整個白天餘裕）。
+效果檢討點：2026-12-29（實測 403 次數／完成頁數／額度消耗）。
