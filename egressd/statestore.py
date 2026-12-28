@@ -281,6 +281,10 @@ class StateStore:
     @staticmethod
     def _bucket_snap(b, mono: float, wall: float):
         return {
+            "base": b.base,                    # B 案：基名＋出口欄（REQ §2）
+            "egress": b.egress,
+            "incident_w": b.last_incident_wall,
+            "incident_h": b.last_incident_code,
             "generation": b.generation,
             "tokens": b.tokens,
             "refill_w": wall - (mono - b.last_refill),
@@ -491,6 +495,20 @@ class StateStore:
         for name, s in snap["buckets"].items():
             b = gov.state.get(name)          # 政策已刪且舊快照無帳簿：忽略（舊口徑）
             if b is None:
+                # B 案：舊裸名快照＋政策已拆對 → 遷移繼承：熔斷＋日額抄給每對
+                # （保守：拆對不讓當日預算翻倍），計數器∕在途證∕修剪帳只給
+                # 主對（清單首位出口＝原單一個體延續身分）。與熱重載同根。
+                egs = ((gov.policy.get("buckets") or {}).get(name)
+                       or {}).get("egresses")
+                pairs = [gov.state.get(f"{name}@{e}") for e in (egs or [])] \
+                    if egs and "@" not in name else []
+                pairs = [p for p in pairs if p is not None]
+                if not pairs:
+                    continue
+                for i, p in enumerate(pairs):
+                    self._fill_bucket(gov, p, s, mono, wall, primary=(i == 0))
+                gov.audit.emit("egress_pair_restored", bucket=name,
+                               pairs=[p.name for p in pairs])
                 continue
             self._fill_bucket(gov, b, s, mono, wall)
         for s in snap.get("retired", []):    # 第 5 步 B：退役世代還原
@@ -503,8 +521,13 @@ class StateStore:
             gov.retired[(name, gen)] = b
             self._fill_bucket(gov, b, s, mono, wall)
 
-    def _fill_bucket(self, gov, b, s, mono: float, wall: float):
-        """快照塊→桶狀態（現行∕退役共用），並重建 permit→世代索引。"""
+    def _fill_bucket(self, gov, b, s, mono: float, wall: float,
+                     primary: bool = True):
+        """快照塊→桶狀態（現行∕退役共用），並重建 permit→世代索引。
+
+        primary=False（B 案拆對遷移的次要對）：只繼承熔斷∕日額∕節拍類狀態，
+        計數器∕violations∕在途證∕修剪帳歸主對——一份帳不抄兩份。
+        """
         gen = int(s.get("generation", 1))
         b.generation = gen
         gov._gen_used[b.name] = max(gov._gen_used.get(b.name, 0), gen)
@@ -520,28 +543,34 @@ class StateStore:
         b.give_up = bool(s["give_up"])
         b.soft_open = bool(s.get("soft_open"))          # 舊快照相容＝False
         b.soft_used_until = _w2m(mono, wall, s.get("soft_used_w"))
-        b.violations = int(s["violations"])
-        b.counters.update(s["counters"])
+        b.last_incident_wall = s.get("incident_w")
+        b.last_incident_code = s.get("incident_h")
+        if primary:
+            b.violations = int(s["violations"])
+            b.counters.update(s["counters"])
         b.throttles = deque(
             (t for t in (_w2m(mono, wall, x) for x in s["throttles_w"]) if t is not None),
             maxlen=1024)
-        b.permits = {}
-        lease = b.lease_s(gov.default_lease())
-        for pid, p in s["permits"].items():
-            b.permits[pid] = {
-                "permit_id": pid, "bucket": b.name, "op": p.get("op", "?"),
-                "trace_id": p.get("trace_id"), "issued_at": wall,
-                "expires_at": float(p["exp_w"]),
-                "lease_s": lease, "probe": p.get("probe"),
-                "_deadline": mono + max(0.0, float(p["exp_w"]) - wall),
-                "_phase": p.get("phase", "per_request"),
-                "_page_id": p.get("page_id")}
-            gov.permit_index[pid] = (b.name, b.generation)
-        b.active = sum(p["_phase"] == "per_request" for p in b.permits.values())
-        b.closed = deque(dict(r) for r in s["closed"])   # 手動修剪（§9）
-        for r in b.closed:
-            r.pop("page_capability", None)   # R1：舊快照消毒（bearer 不得持久化）
-            gov.permit_index.setdefault(r["permit_id"], (b.name, b.generation))
+        if primary:
+            b.permits = {}
+            lease = b.lease_s(gov.default_lease())
+            for pid, p in s["permits"].items():
+                b.permits[pid] = {
+                    "permit_id": pid, "bucket": b.name, "op": p.get("op", "?"),
+                    "trace_id": p.get("trace_id"), "issued_at": wall,
+                    "expires_at": float(p["exp_w"]),
+                    "lease_s": lease, "probe": p.get("probe"),
+                    "_deadline": mono + max(0.0, float(p["exp_w"]) - wall),
+                    "_phase": p.get("phase", "per_request"),
+                    "_page_id": p.get("page_id")}
+                gov.permit_index[pid] = (b.name, b.generation)
+            b.active = sum(p["_phase"] == "per_request"
+                           for p in b.permits.values())
+            b.closed = deque(dict(r) for r in s["closed"])  # 手動修剪（§9）
+            for r in b.closed:
+                r.pop("page_capability", None)  # R1：舊快照消毒
+                gov.permit_index.setdefault(r["permit_id"],
+                                            (b.name, b.generation))
 
     def _apply_event(self, gov, ev):
         mono, wall = time.monotonic(), time.time()

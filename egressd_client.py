@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
 import sys
 import time
@@ -75,12 +76,17 @@ class EgressAcquireUncertain(EgressError):
 class EgressClient:
     def __init__(self, socket_path: str, default_trace_id: str | None = None,
                  infer_bucket: bool = True, session: requests.Session | None = None,
-                 rpc_timeout_s: float = 30.0):
+                 rpc_timeout_s: float = 30.0,
+                 egress: str | None = None):
+        # `egress`（出口維度 B 案）：本進程實際出口（local/float）；缺席讀環境
+        # 變數 HERMES_EGRESS（出口綁定器部署層注入——它知道本進程走哪條路）。
+        # 只對政策宣告了 egresses 的桶有意義：未宣告→落清單首位；非法→拒絕。
         self.socket_path = socket_path
         self.default_trace_id = default_trace_id
         self.auto_bucket = infer_bucket
         self.session = session or requests.Session()
         self.rpc_timeout_s = rpc_timeout_s
+        self.egress = egress or (os.environ.get("HERMES_EGRESS") or None)
         self._domains = None
 
     # ---------- RPC ----------
@@ -208,7 +214,8 @@ class EgressClient:
                 url, None if self.auto_bucket else bucket)
             res = self._rpc("acquire", {"bucket": hop_bucket, "op": op,
                                         "timeout_s": timeout_s, "trace_id": tid,
-                                        "host": hop_host},
+                                        "host": hop_host,
+                                        "egress": self.egress},
                             timeout=rpc_to)
             if "deny" in res:
                 d = res["deny"]
@@ -299,8 +306,12 @@ class EgressAdminClient:
             raise EgressPolicy(e.get("code", "?"), e.get("message", "?"))
         return msg["result"]
 
-    def breaker_reset(self, bucket: str, reason: str):
-        return self._rpc("breaker_reset", {"bucket": bucket, "reason": reason})
+    def breaker_reset(self, bucket: str, reason: str,
+                      egress: str | None = None):
+        params = {"bucket": bucket, "reason": reason}
+        if egress is not None:
+            params["egress"] = egress
+        return self._rpc("breaker_reset", params)
 
     def policy_get(self):
         return self._rpc("policy_get", {})

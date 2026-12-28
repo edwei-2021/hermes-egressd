@@ -279,7 +279,8 @@ class Daemon:
                              params.get("trace_id"), params.get("host"),
                              params.get("page_id"), params.get("phase"),
                              params.get("context_id"), params.get("top_target_id"),
-                             params.get("page_capability"))
+                             params.get("page_capability"),
+                             params.get("egress"))
         if method in ("page_close", "page_heartbeat"):
             return g.page_control("close" if method == "page_close" else "heartbeat",
                                   params.get("bucket"), params.get("page_id"),
@@ -291,7 +292,8 @@ class Daemon:
                               params.get("error"))
         if method == "breaker_reset":
             return g.breaker_reset(params.get("bucket"),
-                                   params.get("reason"))
+                                   params.get("reason"),
+                                   params.get("egress"))
         if method == "state":
             return g.state_snapshot(params.get("bucket"))
         if method == "gate_state":
