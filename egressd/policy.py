@@ -67,7 +67,12 @@ BUCKET_KEYS = {"rate_per_min", "burst", "concurrency", "daily",
                "max_page_waiters",
                # 人類節拍 pacing（Ed 12-26「兩次之間也必須有間隔時間」）：
                "min_gap_s", "gap_jitter_s", "rest_every_n",
-               "rest_s", "rest_jitter_s"}
+               "rest_s", "rest_jitter_s",
+               # 出口維度 B 案（Ed 12-28，REQ-egress-dimension.md）：宣告即拆
+               # {桶 × 出口} 組合；缺席＝單一個體、不標出口（擱置歸屬）。
+               "egresses"}
+# 本裝置（WSL）的出口名冊（裝置屬性，非桶屬性；REQ-egress-dimension.md 第 1 項）
+EGRESS_NAMES = ("local", "float")
 BREAKER_KEYS = {"window_s", "trip_count", "forbidden_window_s",
                 "forbidden_trip_count", "base_s", "max_s", "jitter",
                 "soft_lock_s"}
@@ -201,8 +206,22 @@ def validate(policy: dict) -> dict:
         if not isinstance(name, str):
             raise PolicyError(f"{where}: 桶名需為字串（YAML 裸數字鍵非法），"
                               f"得到 {type(name).__name__}")
+        if "@" in name:
+            raise PolicyError(f"{where}: 桶名不得含 '@'（實例鍵分隔符 "
+                              f"bucket@egress 為系統保留）")
         if not isinstance(b, dict):
             raise PolicyError(f"{where}: 需為映射")
+        # 出口宣告（B 案）：清單、非空、不重複、名冊內（local/float）
+        if "egresses" in b:
+            eg = b["egresses"]
+            if not isinstance(eg, list) or not eg:
+                raise PolicyError(f"{where}.egresses: 需為非空清單")
+            if len(set(eg)) != len(eg):
+                raise PolicyError(f"{where}.egresses: 不得重複")
+            for e in eg:
+                if e not in EGRESS_NAMES:
+                    raise PolicyError(f"{where}.egresses: 未知出口 {e!r}"
+                                      f"（准許：{list(EGRESS_NAMES)}）")
         for k in b:
             if k not in BUCKET_KEYS:
                 raise PolicyError(f"{where}: 未知鍵 {k!r}")
