@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
 from .ledger import PairingError
+from .governor import GovernorDenied
 from .pageunit_classifier import Classifier
 from .proxy import ProxyCredential, SessionRegistry
 from .trace import TraceSink, redact_url
@@ -545,6 +546,18 @@ class ManagedBrowser:
                 page_capability=capability)
             self._page_meta.pop(page_id, None)
             self._pending_closes.discard(page_id)
+        except GovernorDenied as exc:
+            if exc.code in ("bad_page_binding", "unknown_page",
+                            "page_not_live", "page_expired",
+                            "invalid_page_capability"):
+                # daemon 已收牌（同 tab 汰換等）：close 目的已達，就地收尾。
+                self._page_meta.pop(page_id, None)
+                self._pending_closes.discard(page_id)
+                self.log("page_superseded", page_id=page_id[:12], via="close")
+            else:
+                self._pending_closes.add(page_id)
+                self._page_degraded = True
+                self.log("ANOMALY", reason="page_close_failed", err=str(exc)[:120])
         except Exception as exc:
             self._pending_closes.add(page_id)
             self._page_degraded = True
@@ -866,7 +879,16 @@ class ManagedBrowser:
                         "heartbeat", bucket=bucket, page_id=page_id,
                         context_id=context, top_target_id=top,
                         page_capability=capability)
-                except Exception as exc:
+                except GovernorDenied as exc:
+                    # daemon 已收牌（同 tab 新 epoch 汰換／租約過期）：幽靈頁
+                    # 心跳就地清理，不降級（12-29 一 tab 一活頁）。
+                    # bad_page_binding＝daemon page_control 對非活頁收斂碼。
+                    if exc.code in ("bad_page_binding", "page_not_live",
+                                    "unknown_page", "page_expired",
+                                    "invalid_page_capability"):
+                        self._page_meta.pop(page_id, None)
+                        self.log("page_superseded", page_id=page_id[:12])
+                        continue
                     self._page_degraded = True
                     self.log("ANOMALY", reason="page_heartbeat_failed",
                              err=str(exc)[:120])

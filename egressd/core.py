@@ -752,6 +752,13 @@ class Governor:
                         "rate_exhausted", "no_slot", "child_wait_for_slot",
                         "global_rate_exhausted", "queued_ahead"):
                     return self._deny(b, (reason, retry_after), now0)
+                if timeout_s > 0 and reason == "no_page_slot":
+                    # 頁槽只由 close／租約到期釋放（pageunit 本體），本設計
+                    # 的等待路徑（heartbeat/expire/notify）全為 per_request
+                    # 而設——頁相排隊無人喚醒（12-29 試修回退：改讓頁相
+                    # no_page_slot 秒退＋retry_after 到點可重試，由呼叫端
+                    # 顯式重試，與 child_wait_for_slot 的排隊設計不同類）。
+                    return self._deny(b, (reason, retry_after), now0)
                 if budget_out and reason in ("rate_exhausted", "no_slot",
                                              "global_rate_exhausted"):
                     reason = "queued_ahead"    # 較老合格輪次尚在

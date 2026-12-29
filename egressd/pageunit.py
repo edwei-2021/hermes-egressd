@@ -89,8 +89,18 @@ class PageUnitBook:
             raise PageUnitError("missing_permit")
         if key.page_id in self.pages:
             raise PageUnitError("duplicate_page_open")
-        if self.slots_used >= self.max_pages:
+        if self.slots_used >= self.max_pages and not self._same_tab_victims(key):
+            # 同 tab 新 epoch 可汰換（12-29）：一 tab 至多一活頁——sidecar
+            # close 未落地時（實測回填 0 筆 page_close、heartbeat 讓幽靈頁
+            # 永不過期），槽位由 commit_open 強制回收，不再 no_page_slot 卡死
+            # 分頁。無同 tab 舊頁才算真槽位不足。
             raise PageUnitError("no_page_slot")
+
+    def _same_tab_victims(self, key: PageKey) -> list[str]:
+        return [pid for pid, p in self.pages.items()
+                if pid != key.page_id and not p.closing
+                and p.key.context_id == key.context_id
+                and p.key.top_target_id == key.top_target_id]
 
     def commit_open(self, key: PageKey, permit_id: str) -> str:
         """Return a random bearer capability after the durable page grant.
@@ -98,6 +108,15 @@ class PageUnitBook:
         Send it only to the trusted sidecar via the response; never log it.
         """
         self.precheck_open(key, permit_id)
+        # 一 tab 一活頁（12-29）：同 tab 舊 epoch 強制收牌（closing 標記＝
+        # close 語義，未結帳 permit 由其 settle 收尾）。sidecar 的
+        # close_previous 有或無都收斂到同一帳務結果。
+        for pid in self._same_tab_victims(key):
+            victim = self.pages[pid]
+            victim.closing = True
+            if not victim.permits:
+                # 同 close 語義：無未結帳 permit 立即讓出槽（含併發保留）
+                del self.pages[pid]
         capability = secrets.token_urlsafe(32)
         self.pages[key.page_id] = _Page(
             key, capability, deadline=self.clock() + self.page_lease_s,

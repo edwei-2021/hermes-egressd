@@ -99,7 +99,11 @@ buckets:
                                  # 是 rate 頁/分＋daily 誠實總量）。16⇒95 deny、
                                  # 32⇒109 deny/3頁（12-21 灰度實測，皆子資源、
                                  # 不傷資料），64 目標 deny≈0
-    page_lease_s: 180            # 擁有權租約 > 單頁最壞載入（導航逾時 60s×3 倍裕）；
+    page_lease_s: 30             # 擁有權租約改短（12-29）：跨 tab／棄用 tab
+                                 # 的幽靈頁靠租約到期自我治癒（同 tab 翻頁的
+                                 # 舊槽由 pageunit 一 tab 一活頁自動汰換，
+                                 # 實測回填 0 筆 page_close 教訓）。慢頁覆蓋
+                                 # 靠 sidecar 心跳續租（~4s 一續），不靠長度。
                                  # 過期只失頁權（page_degraded），不误傷
     max_page_waiters: 32         # 佇列比槽便宜：SPA 開頁瞬間併發子請求可達數十，
                                  # 排隊不拒絕（child_wait_for_slot 是 wait 不是 deny）
