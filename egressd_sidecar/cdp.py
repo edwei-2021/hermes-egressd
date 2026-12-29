@@ -37,6 +37,15 @@ from .pageunit_classifier import Classifier
 from .proxy import ProxyCredential, SessionRegistry
 from .trace import TraceSink, redact_url
 
+# 頁相請求（page_open/reload/subresource）的排隊預算下限（12-29 修）。
+# 舊值 5.0 是 12-21 灰度期的魔術數字，與 a378da5 節拍換檔（rate 10→5 頁/分、
+# min_gap 6→8~16s 抖動）脫鉤：補牌最壞等待＝令牌補充 60/5=12s＋min_gap
+# 8~16s＝28s，5s 預算必然等不到 → 第 2 頁導航 rate_exhausted 即死
+# （tnnsinyi 回填實測連兩輪卡死，daemon 端有排隊預算、sidecar 沒給）。
+# 30 = 28（可推導最壞值）＋2 餘裕；更大預算的呼叫方可用 acquire_timeout_s
+# 覆寫（max 語義）。per_request 相不受此下限管——那是逐筆閘、非頁節拍。
+_PAGE_PHASE_BUDGET_S = 30.0
+
 try:  # CI 分層依賴界：L0 unit job 不裝 browser extra；只有真連 CDP 才需要
     import websockets
 except ModuleNotFoundError:  # pragma: no cover
@@ -713,7 +722,7 @@ class ManagedBrowser:
                 self._hop_base.pop((sid, base), None)
                 return
             accepted = await self.gate.on_paused(
-                req, timeout_s=(max(5.0, self.acquire_timeout_s)
+                req, timeout_s=(max(_PAGE_PHASE_BUDGET_S, self.acquire_timeout_s)
                                 if getattr(req, "phase", "per_request") != "per_request"
                                 else self.acquire_timeout_s))
             await self._finalize_page_open(decision, req, accepted)
