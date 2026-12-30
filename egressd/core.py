@@ -22,11 +22,13 @@ import threading
 import time
 import uuid
 from collections import deque
+from urllib.parse import urlsplit
 
 from . import __version__, INTERFACE_VERSION
 from .policy import (load as policy_load, PolicyError,
                      canonical_sha256, explicit_server, host_to_ascii,
-                     EGRESS_DYNAMIC, EGRESS_DYNAMIC_DEFAULT, EGRESS_ID_RE)
+                     EGRESS_DYNAMIC, EGRESS_DYNAMIC_DEFAULT, EGRESS_ID_RE,
+                     AUDIT_URL_CAP)
 from .gate import GateState, fx
 from .statestore import (NullStore, StateError, StateStore,          # noqa: F401 再匯出 StateError
                          EV_ACQ, EV_BRK, EV_CMP, EV_DEN, EV_LXP, EV_THR,
@@ -177,6 +179,30 @@ CROSS_EGRESS_WINDOW_S = 900.0
 MAX_GENERATIONS_PER_NAME = 1024      # 同名世代上限，超過＝驗證失敗
 CLOSED_CAP = 2000                    # 每世代 closed 筆數上限
 CLOSED_RETENTION_S = 24 * 3600       # 到期∕結案後 closed 保留 24h
+
+# 稽核 URL/Location 記錄：上限 AUDIT_URL_CAP 在 policy 層（協議常量單一
+# 來源，daemon 與 client 共用）；這裡只做防衛正規化。
+
+
+def _audit_url(raw):
+    """complete 回報的 url/location 防衛正規化：非字串→None（靜默忽略，
+    歸證路徑絕不因稽核元數據噪聲失敗）；超長截斷。"""
+    if not isinstance(raw, str) or not raw:
+        return None
+    return raw[:AUDIT_URL_CAP]
+
+
+def _url_host_mismatch(permit_host, url):
+    """帳本 URL 與領證 host 錯配偵測（同源原則：比對用域名冊同一顆
+    host_to_ascii，稽核時「帳本寫的」與「閘門判的」不會分岔）。
+    回 True＝錯配（客戶端誠實性红旗）；無法判定→False（寧漏不误報）。"""
+    if not permit_host or not url:
+        return False
+    try:
+        h = host_to_ascii(urlsplit(url).hostname or "")
+    except ValueError:
+        return False
+    return h is not None and h != permit_host
 
 
 def _seconds_to_midnight() -> float:
@@ -831,7 +857,7 @@ class Governor:
                 reason, retry_after = "queued_ahead", 0.5
             else:
                 d = self._try_issue(b, op, trace_id, phase, page_key,
-                                    page_capability)
+                                    page_capability, host=host)
                 if d.get("permit"):
                     return self._publish(d, b, op, trace_id, now0)
                 reason, retry_after = d["wait"]
@@ -1323,7 +1349,7 @@ class Governor:
 
     def _try_issue(self, b: BucketState, op: str, trace_id,
                    phase="per_request", page_key=None,
-                   page_capability=None) -> dict:
+                   page_capability=None, host=None) -> dict:
         now = self._now()
         half_open_probe = (b.open_until is not None and now >= b.open_until
                            and (not b.cfg["protected"] or b.soft_open)
@@ -1367,7 +1393,7 @@ class Governor:
                 self.audit.emit("breaker_half_open", bucket=b.name)
             permit = self._issue(b, op, trace_id, probe=half_open_probe,
                                  phase=phase, page_key=page_key,
-                                 page_capability=page_capability)
+                                 page_capability=page_capability, host=host)
             if half_open_probe:
                 b.active_probe_id = permit["permit_id"]
                 self.store.append(EV_BRK, b=b.name, ev="halfopen",
@@ -1398,7 +1424,7 @@ class Governor:
             b.opened_at_wall = b.opened_at_wall  # 保留
             self.audit.emit("breaker_half_open", bucket=b.name)
             permit = self._issue(b, op, trace_id, probe=True, use_token=False,
-                                 phase=phase, page_key=page_key)
+                                 phase=phase, page_key=page_key, host=host)
             b.active_probe_id = permit["permit_id"]
             self.store.append(EV_BRK, b=b.name, ev="halfopen",
                               ap=permit["permit_id"])
@@ -1420,17 +1446,19 @@ class Governor:
             return {"wait": ("no_slot", max(0.05, earliest - now))}
         b.tokens -= 1.0
         return {"permit": self._issue(b, op, trace_id, probe=False,
-                                       phase=phase, page_key=page_key)}
+                                       phase=phase, page_key=page_key,
+                                       host=host)}
 
     def _issue(self, b: BucketState, op, trace_id, probe: bool, use_token=True,
-               phase="per_request", page_key=None, page_capability=None) -> dict:
+               phase="per_request", page_key=None, page_capability=None,
+               host=None) -> dict:
         pid = uuid.uuid4().hex
         lease = b.lease_s(self.default_lease())
         now_wall = time.time()
         permit = {"permit_id": pid, "bucket": b.name, "op": op,
                   "trace_id": trace_id, "issued_at": round(now_wall, 3),
                   "expires_at": round(now_wall + lease, 3),
-                  "lease_s": lease, "probe": probe,
+                  "lease_s": lease, "probe": probe, "host": host,
                   "_deadline": self._now() + lease,
                   "_phase": phase, "_page_id": page_key.page_id if page_key else None}
         b.permits[pid] = permit
@@ -1524,11 +1552,16 @@ class Governor:
 
     # ---------- 核心：complete ----------
     def complete(self, permit_id: str, outcome: dict | None = None,
-                 error: str | None = None) -> dict:
+                 error: str | None = None, url: str | None = None,
+                 location: str | None = None) -> dict:
         if not isinstance(permit_id, str):
             raise RpcError("DENY_POLICY", "bad_params", "permit_id 需為字串")
         if error is not None and not isinstance(error, str):
             raise RpcError("DENY_POLICY", "bad_params", "error 需為字串或 None")
+        # 稽核欄位（Ed 12-30 准案）：非字串靜默忽略、超長截斷——歸證路徑
+        # 絕不因稽核元數據噪聲失敗（http_status 驗證在前，帳務不受影響）。
+        url = _audit_url(url)
+        location = _audit_url(location)
         hs = None
         if outcome is not None:
             if not isinstance(outcome, dict):
@@ -1568,7 +1601,7 @@ class Governor:
                                f"permit {permit_id!r} 不存在")
             if b.retired:
                 return self._complete_retired(b, permit_id, from_permits,
-                                              rec, hs, error)
+                                              rec, hs, error, url, location)
             if from_permits:
                 rec = b.permits.pop(permit_id)
                 if rec.get("_phase", "per_request") == "per_request":
@@ -1583,7 +1616,9 @@ class Governor:
                                    f"permit {permit_id!r} 不存在")
                 if rec.get("settled"):   # 重複歸證：不再重複計入熔斷/槽位
                     self.audit.emit("complete", bucket=b.name, permit_id=permit_id,
-                                    duplicate=True)
+                                    duplicate=True, url=url, location=location,
+                                    url_host_mismatch=_url_host_mismatch(
+                                        rec.get("host"), url) or None)
                     self.store.append(EV_CMP, b=b.name, id=permit_id, dup=1)
                     return {"ok": True, "late": True, "duplicate": True}
             rec = dict(rec, settled=True)
@@ -1629,13 +1664,17 @@ class Governor:
                             http_status=hs, error=error, late=late or None,
                             latency_ms=(outcome or {}).get("latency_ms"),
                             bytes=(outcome or {}).get("bytes"),
+                            url=url, location=location,
+                            url_host_mismatch=_url_host_mismatch(
+                                rec.get("host"), url) or None,
                             trace_id=rec.get("trace_id"))
             self.store.append(EV_CMP, b=b.name, id=permit_id, h=hs, e=error)
             self._notify()          # 槽位/熔斷變更：喚醒調度
             return {"ok": True, "late": late}
 
     def _complete_retired(self, b: BucketState, permit_id: str,
-                          from_permits: bool, rec, hs, error) -> dict:
+                          from_permits: bool, rec, hs, error,
+                          url=None, location=None) -> dict:
         """退役世代結案（§9）：late complete 只對其世代結帳，無熔斷語意。"""
         if from_permits:
             rec = dict(b.permits.pop(permit_id), settled=True)
@@ -1648,7 +1687,8 @@ class Governor:
             late = True
             if rec.get("settled"):
                 self.audit.emit("complete", bucket=b.name, permit_id=permit_id,
-                                duplicate=True, generation=b.generation)
+                                duplicate=True, generation=b.generation,
+                                url=url, location=location)
                 self.store.append(EV_CMP, b=b.name, id=permit_id, dup=1)
                 return {"ok": True, "late": True, "duplicate": True}
             rec = dict(rec, settled=True)
@@ -1665,6 +1705,9 @@ class Governor:
         self.audit.emit("complete", bucket=b.name, permit_id=permit_id,
                         http_status=hs, error=error, late=late or None,
                         generation=b.generation, retired=True,
+                        url=url, location=location,
+                        url_host_mismatch=_url_host_mismatch(
+                            rec.get("host"), url) or None,
                         trace_id=rec.get("trace_id"))
         self.store.append(EV_CMP, b=b.name, id=permit_id, h=hs, e=error)
         return {"ok": True, "late": late, "retired": True}

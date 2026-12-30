@@ -289,7 +289,9 @@ class Daemon:
                                   params.get("page_capability"))
         if method == "complete":
             return g.complete(params.get("permit_id"), params.get("outcome"),
-                              params.get("error"))
+                              params.get("error"),
+                              url=params.get("url"),
+                              location=params.get("location"))
         if method == "breaker_reset":
             return g.breaker_reset(params.get("bucket"),
                                    params.get("reason"),

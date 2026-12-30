@@ -84,6 +84,14 @@ EGRESS_DYNAMIC = "dynamic"
 # dynamic 桶的預設實例（未宣告出口的領證落此＝b591@local 舊帳本身分延續）
 EGRESS_DYNAMIC_DEFAULT = "local"
 EGRESS_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+# 稽核 URL/Location 記錄上限（Ed 12-30「帳本加 URL＋Location」准案）。
+# 放 policy 層＝協議常量單一來源：daemon 截斷與 client 自約束吃同一個數，
+# 不分岔（Ed 設計點 2「同源同顆，不分岔」）。
+# 推導：正典最長合法 URL＝591 BFF 帶完整 query ≈200 字元 → 2 倍餘裕取 512。
+# 目的不是容納惡意長串（那由域名冊與閘門管），是防「自發迴圈把 Location
+# 越滾越長」把日誌撐爆——超過即截斷，截斷本身不掩蓋證據主體。
+AUDIT_URL_CAP = 512
 BREAKER_KEYS = {"window_s", "trip_count", "forbidden_window_s",
                 "forbidden_trip_count", "base_s", "max_s", "jitter",
                 "soft_lock_s"}

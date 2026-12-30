@@ -25,7 +25,8 @@ from urllib.parse import urlparse, urljoin
 
 import requests
 
-from egressd.policy import host_to_ascii   # 域名正規化單一來源（SPEC §5）
+from egressd.policy import (host_to_ascii,   # 域名正規化單一來源（SPEC §5）
+                            AUDIT_URL_CAP)    # 稽核 URL 截斷同一顆常數
 
 
 class EgressError(Exception):
@@ -229,7 +230,9 @@ class EgressClient:
             except Exception as e:
                 try:
                     self._rpc("complete", {"permit_id": permit_id, "outcome": None,
-                                           "error": type(e).__name__}, timeout=rpc_to)
+                                           "error": type(e).__name__,
+                                           "url": url[:AUDIT_URL_CAP]},
+                              timeout=rpc_to)
                 except Exception as ce:   # 歸證也失敗：留痕，但原網路例外仍是主例外
                     print(f"[egressd_client] complete 失敗 permit={permit_id}: "
                           f"{ce}（原例外 {e!r}）", file=sys.stderr)
@@ -243,7 +246,11 @@ class EgressClient:
             for attempt in range(3):
                 try:
                     self._rpc("complete", {"permit_id": permit_id,
-                                           "outcome": outcome, "error": None},
+                                           "outcome": outcome, "error": None,
+                                           "url": url[:AUDIT_URL_CAP],
+                                           "location": (resp.headers.get("location")
+                                                        or "")[:AUDIT_URL_CAP]
+                                           or None},
                               timeout=rpc_to)
                     ce = None
                     break
@@ -262,10 +269,11 @@ class EgressClient:
                 continue              # 下一跳重新定桶、重新領證，才准發出
             return resp
 
-    def _complete_quietly(self, permit_id, outcome, error=None):
+    def _complete_quietly(self, permit_id, outcome, error=None, url=None):
         try:
             self._rpc("complete", {"permit_id": permit_id,
-                                   "outcome": outcome, "error": error})
+                                   "outcome": outcome, "error": error,
+                                   "url": (url or "")[:AUDIT_URL_CAP] or None})
         except Exception as e:  # daemon 失聯：記錄後繼續，不掩蓋原始例外
             print(f"[egressd_client] complete 失敗 permit={permit_id}: {e}", file=sys.stderr)
 
