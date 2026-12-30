@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 
 import encodings.idna as _idna
 
@@ -70,9 +71,19 @@ BUCKET_KEYS = {"rate_per_min", "burst", "concurrency", "daily",
                "rest_s", "rest_jitter_s",
                # 出口維度 B 案（Ed 12-28，REQ-egress-dimension.md）：宣告即拆
                # {桶 × 出口} 組合；缺席＝單一個體、不標出口（擱置歸屬）。
-               "egresses"}
+               "egresses",
+               # IP 輪替制反饋規則（Ed 12-30）：該出口個體終身被標（403）後，
+               # 日額自動降回此值——加量上限不是信仰值，是被驗證不過就自動收。
+               "daily_after_block"}
 # 本裝置（WSL）的出口名冊（裝置屬性，非桶屬性；REQ-egress-dimension.md 第 1 項）
+# `dynamic`（12-30 IP 輪替制）：出口身分＝當下實際 IP，由客戶端宣告、daemon
+# 依名自動立帳（每顆 IP 獨立日額/節拍/熔斷/審計）；固定 IP 已退役，local/float
+# 靜態名冊對實際網路的描述過時，僅留供未啟用 dynamic 的桶使用。
 EGRESS_NAMES = ("local", "float")
+EGRESS_DYNAMIC = "dynamic"
+# dynamic 桶的預設實例（未宣告出口的領證落此＝b591@local 舊帳本身分延續）
+EGRESS_DYNAMIC_DEFAULT = "local"
+EGRESS_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 BREAKER_KEYS = {"window_s", "trip_count", "forbidden_window_s",
                 "forbidden_trip_count", "base_s", "max_s", "jitter",
                 "soft_lock_s"}
@@ -211,17 +222,21 @@ def validate(policy: dict) -> dict:
                               f"bucket@egress 為系統保留）")
         if not isinstance(b, dict):
             raise PolicyError(f"{where}: 需為映射")
-        # 出口宣告（B 案）：清單、非空、不重複、名冊內（local/float）
+        # 出口宣告（B 案）：清單、非空、不重複、名冊內（local/float）；
+        # 或 `dynamic` 字串＝IP 輪替制（12-30），出口身分由客戶端按實際 IP 宣告。
         if "egresses" in b:
             eg = b["egresses"]
-            if not isinstance(eg, list) or not eg:
-                raise PolicyError(f"{where}.egresses: 需為非空清單")
-            if len(set(eg)) != len(eg):
-                raise PolicyError(f"{where}.egresses: 不得重複")
-            for e in eg:
-                if e not in EGRESS_NAMES:
-                    raise PolicyError(f"{where}.egresses: 未知出口 {e!r}"
-                                      f"（准許：{list(EGRESS_NAMES)}）")
+            if eg == EGRESS_DYNAMIC:
+                pass
+            elif not isinstance(eg, list) or not eg:
+                raise PolicyError(f"{where}.egresses: 需為非空清單或 'dynamic'")
+            else:
+                if len(set(eg)) != len(eg):
+                    raise PolicyError(f"{where}.egresses: 不得重複")
+                for e in eg:
+                    if e not in EGRESS_NAMES:
+                        raise PolicyError(f"{where}.egresses: 未知出口 {e!r}"
+                                          f"（准許：{list(EGRESS_NAMES)}∕'dynamic'）")
         for k in b:
             if k not in BUCKET_KEYS:
                 raise PolicyError(f"{where}: 未知鍵 {k!r}")
@@ -230,6 +245,12 @@ def validate(policy: dict) -> dict:
         if "concurrency" in b: _num(b["concurrency"], 1, 100000, f"{where}.concurrency", integer=True)
         if "gate_weight" in b:
             _int_strict(b["gate_weight"], 1, 100, f"{where}.gate_weight")
+        if "daily_after_block" in b:
+            _num(b["daily_after_block"], 1, 100000000,
+                 f"{where}.daily_after_block", integer=True)
+            if "daily" in b and b["daily_after_block"] > b["daily"]:
+                raise PolicyError(f"{where}.daily_after_block 不得 > daily"
+                                  f"（被標後只能收不能放）")
         if b.get("unit", "request") not in ("request", "page"):
             raise PolicyError(f"{where}.unit: request or page required")
         if b.get("unit") == "page":

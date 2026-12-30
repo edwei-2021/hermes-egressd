@@ -25,7 +25,8 @@ from collections import deque
 
 from . import __version__, INTERFACE_VERSION
 from .policy import (load as policy_load, PolicyError,
-                     canonical_sha256, explicit_server, host_to_ascii)
+                     canonical_sha256, explicit_server, host_to_ascii,
+                     EGRESS_DYNAMIC, EGRESS_DYNAMIC_DEFAULT, EGRESS_ID_RE)
 from .gate import GateState, fx
 from .statestore import (NullStore, StateError, StateStore,          # noqa: F401 再匯出 StateError
                          EV_ACQ, EV_BRK, EV_CMP, EV_DEN, EV_LXP, EV_THR,
@@ -120,9 +121,28 @@ def _bucket_instances(name: str, cfg) -> list[str]:
     宣告 `egresses` → 每個出口一個獨立個體（bucket@egress）；缺席＝單一個體、
     不標出口。雙出口是裝置屬性、非桶屬性：日後任何桶在政策宣告即生效，
     核心代碼不用再動。
+
+    `dynamic`（IP 輪替制，Ed 12-30）：只保底建預設實例（bucket@local＝舊裸名
+    時代帳本的延續身分），其餘實例由 acquire 依客戶端宣告的實際 IP 動態立帳。
     """
     egs = cfg.get("egresses") if isinstance(cfg, dict) else None
+    if egs == EGRESS_DYNAMIC:
+        return [f"{name}@{EGRESS_DYNAMIC_DEFAULT}"]
     return [f"{name}@{e}" for e in egs] if egs else [name]
+
+
+def _eff_daily(b) -> "int | None":
+    """當日有效日額（12-30 IP 輪替制反饋規則，Ed 准）。
+
+    該出口個體終身被標過（403 計數 >0，計數器隨實例持久、新 IP 歸零）→
+    日額自動收回收縮值 `daily_after_block`；髒 IP 只收自己那本帳，乾淨
+    IP 不受連坐。加量上限因此是被驗證不過就自動收的動態值，不是信仰值。
+    """
+    d = b.cfg.get("daily")
+    if d and b.cfg.get("daily_after_block") \
+            and b.counters.get("forbidden", 0) > 0:
+        return b.cfg["daily_after_block"]
+    return d
 
 
 class _EgressAudit:
@@ -324,6 +344,14 @@ class Governor:
                 legacy[name] = self.state[name]
         for name in list(self.state):
             if name not in new_names:
+                # dynamic 桶的 IP 實例（12-30）：不在政策名冊Expand集合屬常態，
+                # 其生命週期隨 IP、不隨政策熱重載——退役會清零在跑 IP 的日額
+                # 與熔斷，正是本制度要防的帳本遺忘，一律保留。
+                _b0, _, _e0 = name.rpartition("@")
+                _c0 = self.policy["buckets"].get(_b0) if _e0 else None
+                if _c0 and _c0.get("egresses") == EGRESS_DYNAMIC \
+                        and EGRESS_ID_RE.match(_e0):
+                    continue
                 self._retire_bucket(name)
         for name, cfg in self.policy["buckets"].items():
             for idx, inst in enumerate(_bucket_instances(name, cfg)):
@@ -445,16 +473,59 @@ class Governor:
 
     def _adopt_unknown_bucket(self, name):
         """§9：重放遇到政策已刪名的 EV_ACQ → 合成退役世代接帳，
-        permit 不孤兒（late complete 仍可結案）。"""
+        permit 不孤兒（late complete 仍可結案）。
+
+        dynamic 桶的 IP 實例例外（12-30）：政策名冊本就不含動態 IP 名，
+        重放見其 EV_ACQ 屬正常开机延续 → 採**現役**個體接帳（帳本＝該 IP
+        的日額與熔斷歷史隨 IP 終身，非政策生命週期），不得誤判退役。
+        """
         if not isinstance(name, str):
             return None
+        base = name.rsplit("@", 1)[0] if "@" in name else name
+        dyn = False
+        with self._lock:
+            bcfg = (self.policy.get("buckets") or {}).get(base)
+            if (bcfg and bcfg.get("egresses") == EGRESS_DYNAMIC
+                    and "@" in name and EGRESS_ID_RE.match(name.split("@", 1)[1])):
+                dyn = True
         gen = self._gen_used.get(name, 0) + 1
         self._gen_used[name] = gen
-        b = BucketState(name, {}, generation=gen)
+        b = BucketState(name, bcfg or {}, generation=gen)
+        b.last_refill = self._now()
+        if dyn:
+            b.retired = False
+            self.state[name] = b
+            self.audit.emit("egress_instance_born", bucket=name,
+                            reason="開機重放：dynamic 桶 IP 實例延續接帳")
+            return b
         b.retired = True
         b.retired_at_wall = time.time()
-        b.last_refill = self._now()
         self.retired[(name, gen)] = b
+        return b
+
+    def _spawn_dynamic_instance(self, inst):
+        """dynamic 桶：acquire 宣告新 IP 出口 → 就地立帳（Ed 12-30 IP 輪替制）。
+
+        呼叫端須持鎖。僅當 inst 為 `dynamic基名@合法出口id` 才成立；
+        世代上限沿用 MAX_GENERATIONS_PER_NAME（帳本爆炸的最後閘）。
+        回 None ＝不成立（呼叫端續走 unknown_bucket 拒絕路徑）。
+        """
+        base, sep, egress = inst.rpartition("@")
+        if not sep or not EGRESS_ID_RE.match(egress):
+            return None
+        bcfg = (self.policy.get("buckets") or {}).get(base)
+        if not bcfg or bcfg.get("egresses") != EGRESS_DYNAMIC:
+            return None
+        if self._gen_used.get(inst, 0) + 1 > MAX_GENERATIONS_PER_NAME:
+            raise RpcError("DENY_POLICY", "generation_cap",
+                           f"出口實例 {inst!r} 世代數達上限")
+        gen = self._gen_used.get(inst, 0) + 1
+        self._gen_used[inst] = gen
+        b = BucketState(inst, bcfg, generation=gen)
+        b.last_refill = self._now()
+        self.state[inst] = b
+        self.audit.emit("egress_instance_born", bucket=inst,
+                        reason="dynamic 桶：新出口 IP 首次領證，獨立立帳")
         return b
 
     def _closed_append(self, b: BucketState, rec: dict):
@@ -688,7 +759,21 @@ class Governor:
                 bcfg = (self.policy.get("buckets") or {}).get(bucket)
             if bcfg and bcfg.get("egresses"):
                 egresses = bcfg["egresses"]
-                if egress is None:
+                if egresses == EGRESS_DYNAMIC:
+                    # IP 輪替制（Ed 12-30）：出口身分＝客戶端宣告的實際 IP 指紋，
+                    # 每顆 IP 獨立帳本（日額/節拍/熔斷/審計各自成立）。名稱須過
+                    # 格式閘（防帳本爆炸/注入）；未宣告者落預設實例（舊帳延續）。
+                    if egress is None:
+                        egress = EGRESS_DYNAMIC_DEFAULT
+                        self.audit.emit("egress_defaulted",
+                                        bucket=f"{bucket}@{egress}",
+                                        reason="dynamic 桶：客戶端未宣告出口")
+                    elif not EGRESS_ID_RE.match(egress):
+                        raise RpcError("DENY_POLICY", "unknown_egress",
+                                       f"出口識別不合法 {egress!r}"
+                                       f"（須符合 ^[A-Za-z0-9][A-Za-z0-9._-]"
+                                       f"{{0,63}}$）")
+                elif egress is None:
                     egress = egresses[0]
                     self.audit.emit("egress_defaulted",
                                     bucket=f"{bucket}@{egress}",
@@ -705,6 +790,8 @@ class Governor:
         deadline = now0 + timeout_s
         with self.cond:
             b = self.state.get(bucket)
+            if b is None:
+                b = self._spawn_dynamic_instance(bucket)   # dynamic 桶新 IP 就地立帳
             if b is None:
                 raise RpcError("DENY_POLICY", "unknown_bucket",
                                f"未註冊的桶 {bucket!r}")
@@ -1179,7 +1266,8 @@ class Governor:
                 cands.append(b.open_until)
             if b.next_grant_at is not None and b.next_grant_at > now:
                 cands.append(b.next_grant_at)   # 人類間隔／休息到期準時回場
-            if b.cfg.get("daily") and b.daily_used >= b.cfg["daily"]:
+            _d = _eff_daily(b)
+            if _d and b.daily_used >= _d:
                 cands.append(now + _seconds_to_midnight())
         future = [c for c in cands if c > now]
         if not future:
@@ -1228,7 +1316,8 @@ class Governor:
                 return ("breaker_open", b.open_until - now)
             if b.probe_outstanding:
                 return ("breaker_open", 0.5)   # 探測證在途，其餘一律候診
-        if b.cfg.get("daily") and b.daily_used >= b.cfg["daily"]:
+        _d = _eff_daily(b)
+        if _d and b.daily_used >= _d:
             return ("daily_budget", _seconds_to_midnight())
         return None
 
@@ -1779,7 +1868,7 @@ class Governor:
                                 "probe_outstanding": b.probe_outstanding,
                                 "soft_open": b.soft_open,
                                 "give_up": b.give_up},
-                    "daily": {"used": b.daily_used, "limit": b.cfg.get("daily"), "date": b.date},
+                    "daily": {"used": b.daily_used, "limit": _eff_daily(b), "date": b.date},
                     "concurrency": {"in_use": b.active + (
                         b.page_book.slots_used if b.page_book else 0),
                         "limit": int(b.cfg["concurrency"])},
