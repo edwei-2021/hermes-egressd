@@ -64,7 +64,10 @@ def main(argv=None):
             return 3
     try:
         gov = Governor(a.policy, audit, seed=a.seed, lease_override=a.lease_s,
-                       store=store)
+                       store=store,
+                       override_path=(
+                           os.path.join(state_dir, "budget_override.json")
+                           if state_dir else None))
     except PolicyError as e:
         print(f"政策非法，拒絕啟動: {e}", file=sys.stderr)
         return 2

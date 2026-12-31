@@ -32,7 +32,8 @@ from . import __version__
 
 DATA_METHODS = {"acquire", "complete", "state", "domains", "health",
                 "gate_state", "page_close", "page_heartbeat"}
-ADMIN_METHODS = {"breaker_reset", "shutdown", "policy_get", "health"}
+ADMIN_METHODS = {"breaker_reset", "shutdown", "policy_get", "health",
+                 "daily_override"}
 KNOWN_METHODS = DATA_METHODS | ADMIN_METHODS
 _WRITE_DEADLINE_S = 5.0
 
@@ -304,6 +305,8 @@ class Daemon:
             return g.domains_map()
         if method == "policy_get":
             return g.policy_get()
+        if method == "daily_override":
+            return g.daily_override(params)
         if method == "health":
             return g.health()
         if method == "shutdown":
