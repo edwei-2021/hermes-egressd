@@ -15,6 +15,8 @@
 """
 from __future__ import annotations
 
+import datetime
+import json
 import os
 import math
 import random
@@ -147,6 +149,47 @@ def _eff_daily(b) -> "int | None":
     return d
 
 
+def budget_override_validate(raw, buckets_cfg):
+    """人工放額驗證（Ed 鐵律 12-31：自家額度閘必能被人工覆寫，
+    風險由放額流程告知、閘本身無權阻止）。
+
+    回傳（正規化 dict｜None, 錯誤訊息｜None）。五項有效條件——
+    缺項 fail-closed 是防止閘被「忘記開著」，不是限制放的權限：
+      enabled 為 true；bucket 為政策存在的基名且有 `daily`；
+      extra_daily 為 1..daily 整數——上限推導：最多補回一整日
+      「乾淨 IP 額度」，且放額只抬日額閘，rate／人類間隔／熔斷／
+      併發全數不動，實體節流閘仍是硬頂；until 為附時區 ISO 時間
+      ——不設「永久開著」這種選項，到期是唯一复审點；
+      reason 必填（每一筆放額放行都要能在審計裡對到原因）。
+    """
+    if not isinstance(raw, dict):
+        return None, "覆寫檔必須是物件"
+    if raw.get("enabled") is not True:
+        return None, "enabled 必須為 true"
+    base = raw.get("bucket")
+    cfg = buckets_cfg.get(base) if isinstance(base, str) else None
+    if not cfg:
+        return None, "bucket 不存在於政策"
+    daily = cfg.get("daily")
+    if not isinstance(daily, int) or daily <= 0:
+        return None, "該桶未設 daily，無需放額"
+    extra = raw.get("extra_daily")
+    if not isinstance(extra, int) or isinstance(extra, bool) \
+            or not 1 <= extra <= daily:
+        return None, f"extra_daily 必須為 1~{daily} 整數"
+    try:
+        dt = datetime.datetime.fromisoformat(str(raw.get("until")))
+    except (TypeError, ValueError):
+        return None, "until 必須為附時區 ISO 時間"
+    if dt.tzinfo is None:
+        return None, "until 必須含時區"
+    reason = raw.get("reason")
+    if not (isinstance(reason, str) and reason.strip()):
+        return None, "reason 必填（審計要求）"
+    return {"bucket": base, "extra_daily": extra,
+            "until": dt.timestamp(), "reason": reason.strip()}, None
+
+
 class _EgressAudit:
     """B 案審計包裝：bucket= 為實例鍵時自動注入 `egress` 欄（事件帶出口欄）。
 
@@ -249,7 +292,7 @@ class Waiter:
 
 class Governor:
     def __init__(self, policy_path: str, audit, seed=None, lease_override=None,
-                 store=None, clock=None):
+                 store=None, clock=None, override_path=None):
         # 契約：clock 為 None 時於「建構當下」解析 core.time.monotonic，
         # 不在 def 期綁死——測試以替換 core.time 注入假時鐘（獨立合規閘
         # l0_tests 依賴此契約）。
@@ -276,6 +319,13 @@ class Governor:
         self.remaining_quantum = 0
         self._mtime = 0
         self.policy, self.policy_hash = self._load(strict=True)
+        # 人工放額（Ed 鐵律 12-31）：閘必須可被人工覆寫，風險告知是放額
+        # 流程的責任、閘本身無權阻止。檔由 admin RPC daily_override 寫入
+        # （重啟續存；到期自動失效 fail-closed）。未給 state-dir 不啟用。
+        self.override_path = override_path
+        self.budget_override = None
+        self._ovr_mtime = 0
+        self._reload_override()
         self.state: dict[str, BucketState] = {}
         # ---- 第 5 步 B（提案 §9）：退役世代帳簿＋permit→世代索引 ----
         self.retired: dict[tuple[str, int], BucketState] = {}
@@ -594,7 +644,100 @@ class Governor:
     def default_lease(self) -> float:
         return float(self.policy["lease_s"])
 
+    def _reload_override(self):
+        """讀覆寫檔→驗證→生效；檔消失/到期/非法一律 fail-closed。
+        錯誤只審計（每次 mtime 變更記一筆），不影響主循環。"""
+        p = self.override_path
+        if not p:
+            return
+        try:
+            m = os.stat(p).st_mtime_ns
+        except OSError:
+            self.budget_override = None          # 檔被移除＝收回
+            self._ovr_mtime = 0
+            return
+        if m == self._ovr_mtime:
+            return
+        self._ovr_mtime = m
+        try:
+            with open(p, encoding="utf-8") as fh:
+                raw = json.load(fh)
+            err = None
+        except (OSError, ValueError) as e:
+            raw, err = None, f"讀檔失敗：{e}"
+        if err is None:
+            self.budget_override, err = budget_override_validate(
+                raw, self.policy["buckets"])
+        if err:
+            self.budget_override = None
+            self.audit.emit("budget_override_rejected", file=str(p),
+                            error=err)
+            return
+        o = self.budget_override
+        if o is None:
+            return                             # 防禦：驗證回空一律視同未生效
+        self.audit.emit("budget_override_loaded", bucket=o["bucket"],
+                        extra_daily=o["extra_daily"], until=o["until"],
+                        reason=o["reason"])
+
+    def _effective_daily(self, b) -> "int | None":
+        """當日有效日額＝反饋值＋人工放額（有效時）。放額只抬「日額」
+        這一閘；rate／人類間隔／熔斷／併發一律不動。"""
+        d = _eff_daily(b)
+        o = self.budget_override
+        if o is None:
+            return d
+        if time.time() >= o["until"]:
+            self.budget_override = None          # 到期自清，不等檔案重讀
+            return d
+        if d is not None and b.base == o["bucket"]:
+            return d + o["extra_daily"]
+        return d
+
+    def daily_override(self, params: dict) -> dict:
+        """人工放額（Ed 鐵律 12-31）：設定／收回 <state-dir>/
+        budget_override.json，驗證通過立即生效＋落盤＋審計。
+        {bucket, extra_daily, until, reason} 或 {disable: true}。"""
+        with self._lock:
+            self.reload_if_changed()
+            if not self.override_path:
+                raise RpcError(
+                    "DENY_POLICY", "override_no_state_dir",
+                    "人工放額需 state-dir（重啟續存＋審計可追），"
+                    "未設定時不啟用記憶體版")
+            if params.get("disable") is True:
+                try:
+                    os.remove(self.override_path)
+                except OSError:
+                    pass
+                self.budget_override = None
+                self._ovr_mtime = 0
+                self.audit.emit("budget_override_removed")
+                return {"override": None}
+            raw = {"enabled": True, "bucket": params.get("bucket"),
+                   "extra_daily": params.get("extra_daily"),
+                   "until": params.get("until"),
+                   "reason": params.get("reason")}
+            o, err = budget_override_validate(raw, self.policy["buckets"])
+            if err:
+                raise RpcError("DENY_POLICY", "override_invalid", err)
+            tmp = self.override_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(raw, fh, ensure_ascii=False)
+            os.replace(tmp, self.override_path)
+            try:
+                self._ovr_mtime = os.stat(
+                    self.override_path).st_mtime_ns
+            except OSError:
+                self._ovr_mtime = 0
+            self.budget_override = o
+            self.audit.emit("budget_override_set", bucket=o["bucket"],
+                            extra_daily=o["extra_daily"],
+                            until=o["until"], reason=o["reason"])
+            return {"override": o}
+
     def reload_if_changed(self, force_audit=False):
+        self._reload_override()
         try:
             m = os.stat(self.policy_path).st_mtime_ns
         except OSError:
@@ -1292,7 +1435,7 @@ class Governor:
                 cands.append(b.open_until)
             if b.next_grant_at is not None and b.next_grant_at > now:
                 cands.append(b.next_grant_at)   # 人類間隔／休息到期準時回場
-            _d = _eff_daily(b)
+            _d = self._effective_daily(b)
             if _d and b.daily_used >= _d:
                 cands.append(now + _seconds_to_midnight())
         future = [c for c in cands if c > now]
@@ -1342,7 +1485,7 @@ class Governor:
                 return ("breaker_open", b.open_until - now)
             if b.probe_outstanding:
                 return ("breaker_open", 0.5)   # 探測證在途，其餘一律候診
-        _d = _eff_daily(b)
+        _d = self._effective_daily(b)
         if _d and b.daily_used >= _d:
             return ("daily_budget", _seconds_to_midnight())
         return None
@@ -1911,7 +2054,9 @@ class Governor:
                                 "probe_outstanding": b.probe_outstanding,
                                 "soft_open": b.soft_open,
                                 "give_up": b.give_up},
-                    "daily": {"used": b.daily_used, "limit": _eff_daily(b), "date": b.date},
+                    "daily": {"used": b.daily_used,
+                              "limit": self._effective_daily(b),
+                              "date": b.date},
                     "concurrency": {"in_use": b.active + (
                         b.page_book.slots_used if b.page_book else 0),
                         "limit": int(b.cfg["concurrency"])},

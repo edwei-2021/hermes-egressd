@@ -112,7 +112,7 @@ L0 是全域**對外請求的速率治理層**（egress governor）。它只回�
 
 * 傳輸：**Unix domain socket**，**兩條、分權限面（H1-03）**：
   * 資料面 `--socket`（daemon 建檔 `chmod 0660`）：`acquire`｜`complete`｜`state`｜`domains`｜`health`
-  * 管理面 `--admin-socket`（預設 `<socket>.admin`，`chmod 0600`）：`breaker_reset`｜`shutdown`｜`policy_get`｜`health`
+  * 管理面 `--admin-socket`（預設 `<socket>.admin`，`chmod 0600`）：`breaker_reset`｜`shutdown`｜`policy_get`｜`health`｜`daily_override`
   * 在錯誤的面呼叫合法方法 → `DENY_POLICY/method_not_allowed`（拒絕≠執行，daemon 照常服務）。
 * 幀式：**newline-delimited JSON**，一行一請求、一行一应答。長連線，一個連線可發多筆。
 * 請求：`{"id": <any>, "method": "<白名單方法>", "params": { ... }}\n`
@@ -120,7 +120,7 @@ L0 是全域**對外請求的速率治理層**（egress governor）。它只回�
 * 失敗：`{"id": <同>, "error": {"class": "...", "code": "...", "message": "..."}}\n`
 * 協定層錯誤（不是業務拒絕）：非 JSON 行 → `DENY_POLICY/bad_json`；`params` 非映射 → `DENY_POLICY/bad_params`；白名單外方法 → `DENY_POLICY/unknown_method`；任何未預料內部異常 → `DENY_POLICY/internal`（**回錯＋stderr 留痕，絕不讓連線無聲死掉**）。
 
-**方法白名單**：資料面 `acquire`｜`complete`｜`state`｜`domains`｜`health`；管理面 `breaker_reset`｜`policy_get`｜`health`｜`shutdown`。兩面皆無 → `unknown_method`。
+**方法白名單**：資料面 `acquire`｜`complete`｜`state`｜`domains`｜`health`；管理面 `breaker_reset`｜`policy_get`｜`health`｜`shutdown`｜`daily_override`。兩面皆無 → `unknown_method`。
 
 ---
 
@@ -227,7 +227,9 @@ breaker_reset(bucket: str, reason: str)   → {ok: true, was: {level, open_until
 
 `domains()` → `{domains: {模式: 桶名}}`。客戶端**每跳**用它推桶（不做客戶端快取，政策熱重載即時生效）。只回域名冊，不含政策其他內容。
 
-註：`breaker_reset`∕`policy_get`∕`shutdown` 只存在於**管理面 socket（0600）**；在資料面呼叫回 `DENY_POLICY/method_not_allowed`（H1-03）。`breaker_reset` 同時清除 protected 與 give_up 態。
+註：`breaker_reset`∕`policy_get`∕`shutdown`∕`daily_override` 只存在於**管理面 socket（0600）**；在資料面呼叫回 `DENY_POLICY/method_not_allowed`（H1-03）。`breaker_reset` 同時清除 protected 與 give_up 態。
+
+`daily_override(bucket, extra_daily, until, reason)` — 人工放額（Ed 12-31：自家額度閘必能被人工覆寫，有風險只告知、不得擋）。語意：生效日額＝原生效日額（含被標降額）＋`extra_daily`；**只抬日額閘**，rate／容量／熔斷一律不動（熔斷要停手仍用 `breaker_reset` 的對偶權限）。約束：`0 < extra_daily ≤ daily`（政策額度上限，可推導）、`until`＝UTC ISO 帶時區（**到期 fail-closed**：判鐘不判計時器，過期自動失效、崩潰不殘閘）、`reason` 必填非空（審計）、`bucket`＝政策桶名（×出口拆對共用同一放額，同 `breaker_reset` 慣例）。同時僅一筆生效，再呼叫＝覆寫；`{disable: true}`＝收回。持久化 `<state_dir>/budget_override.json`（0600）跨重啟續存，開機讀檔發 `budget_override_loaded` 審計。非法輸入 → `POLICY_ERROR/override_invalid`（不動閘）。審計：`budget_override_set`∕`budget_override_removed`。
 
 ### 4.9 `gate_state` — 讀全域出口閘狀態（資料面唯讀，l0.2）
 
@@ -448,7 +450,7 @@ c.state(bucket=None); c.health(); c.infer_bucket(url); c.close()
 * 助手：`c.gate_state()`（l0.2，§4.9）；`c.health()` 於 l0.2 起帶 `api_version`∕`gate` 摘要。
 * 不在域名冊的主機 → `EgressPolicy/no_bucket_map`（**預設拒發**；要放行就先把域名寫進政策檔——政策檔即白名單）。
 * 429 的真實響應如實回 `requests.Response`（不抛錯）——鎖不鎖由 daemon 依歸證決定，客戶端不擅自重試。
-* **`EgressAdminClient(socket_path)`（管理面 0600）**：`breaker_reset(bucket, reason)`∕`policy_get()`∕`health()`∕`shutdown()`。治理資料（政策全文、人工解封）只從這條線走。
+* **`EgressAdminClient(socket_path)`（管理面 0600）**：`breaker_reset(bucket, reason)`∕`policy_get()`∕`health()`∕`shutdown()`∕`daily_override(bucket=None, extra_daily=None, until=None, reason=None, disable=False)`。治理資料（政策全文、人工解封、人工放額）只從這條線走。
 
 ## 10. 執行
 

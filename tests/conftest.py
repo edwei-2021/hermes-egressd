@@ -129,7 +129,8 @@ class DaemonCtl:
     # --- RPC ---
     def rpc(self, method, params=None, timeout=15, admin=None):
         # 管理面方法自動走 admin socket（除非明確指定 admin=False）
-        admin_only = method in {"breaker_reset", "shutdown", "policy_get"}
+        admin_only = method in {"breaker_reset", "shutdown", "policy_get",
+                                "daily_override"}
         path = self.admin_sock if (admin if admin is not None
                                    else admin_only) else self.sock
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

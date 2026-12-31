@@ -321,6 +321,23 @@ class EgressAdminClient:
             params["egress"] = egress
         return self._rpc("breaker_reset", params)
 
+    def daily_override(self, bucket: str | None = None,
+                       extra_daily: int | None = None,
+                       until: str | None = None,
+                       reason: str | None = None, disable: bool = False):
+        """人工放額（SPEC §4.8）：只抬日額閘、到期自動失效；
+        disable=True 收回。非法參數回 POLICY_ERROR/override_invalid。"""
+        params: dict = {"disable": disable}
+        if bucket is not None:
+            params["bucket"] = bucket
+        if extra_daily is not None:
+            params["extra_daily"] = extra_daily
+        if until is not None:
+            params["until"] = until
+        if reason is not None:
+            params["reason"] = reason
+        return self._rpc("daily_override", params)
+
     def policy_get(self):
         return self._rpc("policy_get", {})
 
