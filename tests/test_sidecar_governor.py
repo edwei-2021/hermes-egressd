@@ -209,3 +209,63 @@ def test_grant_is_frozen_and_validated():
     with pytest.raises(Exception):
         Grant(permit_id="p", bucket="b",
               lease_s=1.0).lease_s = 2.0  # frozen  # type: ignore[misc]
+
+
+# ---- permit 桶名配對（12-31 P0：#27 dynamic 出口立帳名 `<邏輯桶>@<出口>`）------
+# 事故：daemon 對 dynamic 桶回 permit.bucket="bsinyi@local"，governor 以請求時
+# 的邏輯桶名 "bsinyi" 逐字比對 → 判 invalid permit → AcquireUncertain →
+# 瀏覽器鏈 fail-closed（net::ERR_BLOCKED_BY_CLIENT）。守則：許可證名字仍要
+# 配對（防跨桶錯帳），但邏輯桶名 ∕ 該桶的實例名（恰好一個 @ 段）都算相符。
+
+import json as _json  # noqa: E402
+import os as _os  # noqa: E402
+import tempfile as _tempfile  # noqa: E402
+import threading as _threading  # noqa: E402
+
+
+def _stub_daemon(canned: dict) -> str:
+    """單發 UDS 樁：每條連線回固定回包行（不碰政策∕計價，只驗回包校驗層）。"""
+    path = _os.path.join(_tempfile.mkdtemp(), "govstub.sock")
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(path)
+    srv.listen(8)
+    payload = (_json.dumps(canned) + "\n").encode()
+
+    def serve():
+        while True:
+            try:
+                conn = srv.accept()[0]
+            except OSError:
+                return
+            try:
+                conn.recv(65536)
+                conn.sendall(payload)
+            finally:
+                conn.close()
+
+    _threading.Thread(target=serve, daemon=True).start()
+    return path
+
+
+def _permit_canned(bucket: str) -> dict:
+    return {"id": 1, "result": {"permit": {"permit_id": "p1",
+                                           "bucket": bucket, "lease_s": 60}}}
+
+
+def test_acquire_accepts_dynamic_instance_permit_name():
+    g = UnixGovernor(_stub_daemon(_permit_canned("fixture@local")))
+    grant = run(g.acquire("fixture", "scrape", "t-dyn"))
+    assert grant.bucket == "fixture@local"     # 實例名要留給 page_control 用
+    assert grant.permit_id == "p1"
+
+
+def test_acquire_rejects_foreign_bucket_name():
+    g = UnixGovernor(_stub_daemon(_permit_canned("other@local")))
+    with pytest.raises(AcquireUncertain):
+        run(g.acquire("fixture", "scrape", "t-foreign"))
+
+
+def test_acquire_rejects_multi_at_instance_name():
+    g = UnixGovernor(_stub_daemon(_permit_canned("fixture@local@evil")))
+    with pytest.raises(AcquireUncertain):
+        run(g.acquire("fixture", "scrape", "t-multiat"))
