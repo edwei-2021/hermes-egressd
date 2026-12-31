@@ -118,7 +118,16 @@ class UnixGovernor:
 
     async def page_enabled(self, bucket: str) -> bool:
         state = await self._rpc("state", {"bucket": bucket}, self.rpc_timeout_s)
-        return (state.get("policy") or {}).get("unit") == "page"
+        pol = state.get("policy")
+        if pol is None:
+            # #27 B 案：基名查 state 回「逐對視窗」{桶@出口: {...}}（刻意無
+            # 匯總列）。unit 是桶的邏輯屬性——各實例同 cfg——取任一實例的
+            # policy 判即可。12-31 事故：舊碼只認平鋪回包 → dynamic 桶一律
+            # 判未開頁次 → page 模式無聲熄火、全鏈退回 per_request。
+            views = [v for v in state.values()
+                     if isinstance(v, dict) and isinstance(v.get("policy"), dict)]
+            pol = views[0]["policy"] if views else None
+        return (pol or {}).get("unit") == "page"
 
     async def acquire(self, bucket: str, op: str, trace_id: str,
                       timeout_s: float = 0.0,

@@ -269,3 +269,32 @@ def test_acquire_rejects_multi_at_instance_name():
     g = UnixGovernor(_stub_daemon(_permit_canned("fixture@local@evil")))
     with pytest.raises(AcquireUncertain):
         run(g.acquire("fixture", "scrape", "t-multiat"))
+
+
+# ── page_enabled ∕ B 案逐對視窗（12-31 P0'：基名回 {桶@出口:{...}} 非平鋪）──
+
+def _state_canned(result: dict) -> dict:
+    return {"id": 1, "result": result}
+
+
+def test_page_enabled_accepts_pairs_view_from_base_name():
+    """#27 B 案：基名查 state 回逐對字典。unit 是桶的邏輯屬性（各實例同
+    cfg），page_enabled 必須能在該視窗上判頁次制——否則 page 模式對所有
+    dynamic 桶無聲熄火，全鏈退回 per_request（12-31 信義 A 腿超時真因）。"""
+    pairs = {"fixture@local": {"base": "fixture",
+                               "policy": {"unit": "page"}}}
+    g = UnixGovernor(_stub_daemon(_state_canned(pairs)))
+    assert run(g.page_enabled("fixture")) is True
+
+
+def test_page_enabled_accepts_flat_single_instance():
+    flat = {"base": "fixture", "policy": {"unit": "page"}}
+    g = UnixGovernor(_stub_daemon(_state_canned(flat)))
+    assert run(g.page_enabled("fixture@local")) is True
+
+
+def test_page_enabled_false_for_request_unit():
+    pairs = {"fixture@local": {"base": "fixture",
+                               "policy": {"unit": "request"}}}
+    g = UnixGovernor(_stub_daemon(_state_canned(pairs)))
+    assert run(g.page_enabled("fixture")) is False
